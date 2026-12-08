@@ -22,6 +22,15 @@ If this checkout lives inside a managed agent workspace, also follow that worksp
 root policy and `Project_Android` context files; they win on safety, approvals,
 verification, and truthfulness.
 
+## Project memory
+
+For project intent or handoff context, look up `rgremote` in the Engineering
+Knowledge System Project Registry and open its Start Here record when you have
+owner-authorized access, or use owner-provided portable context. Continue with
+repository guidance when neither is available. Verify current status against
+source and verification evidence.
+Return material findings and their evidence as a proposed handoff.
+
 ## What This Repo Is
 
 Personal-use Android remote (Kotlin, Jetpack Compose) for a TCL Roku TV plus an Onn
