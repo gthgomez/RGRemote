@@ -16,6 +16,59 @@ import org.junit.Test
 
 class RokuConnectionCoordinatorTest {
     @Test
+    fun sendWithRecovery_onlySendsToTheMatchingSerialAtAReusedAddress() = runBlocking {
+        val livingRoom = testDevice().copy(uniqueId = "living-room")
+        val bedroom = livingRoom.copy(id = "roku:bedroom", uniqueId = "bedroom")
+        val delivered = mutableListOf<RegisteredDevice>()
+        val gateway = object : RokuEcpGateway {
+            override suspend fun send(device: RegisteredDevice, command: RemoteCommand): Result<Unit> {
+                delivered += device
+                return Result.success(Unit)
+            }
+
+            override suspend fun queryDeviceInfo(device: RegisteredDevice): RokuDeviceInfo =
+                RokuDeviceInfo(friendlyName = "Bedroom", serialNumber = "Bedroom", powerMode = "PowerOn")
+
+            override suspend fun queryActiveApp(device: RegisteredDevice): ActiveApp? = error("Unexpected probe")
+            override suspend fun queryApps(device: RegisteredDevice): List<RokuApp> = error("Unexpected probe")
+        }
+        val coordinator = RokuConnectionCoordinator(
+            gateway,
+            rescan = { 0 },
+            lookup = { id -> listOf(livingRoom, bedroom).firstOrNull { it.id == id } },
+            hasConflictingEndpoint = { true },
+        )
+
+        assertTrue(coordinator.sendWithRecovery(livingRoom, RemoteCommand.Home).isFailure)
+        assertTrue(coordinator.sendWithRecovery(bedroom, RemoteCommand.Home).isSuccess)
+        assertEquals(listOf(bedroom), delivered)
+    }
+
+    @Test
+    fun sendWithRecovery_usesTheReplacementIdentityAndSkipsRemovedDevices() = runBlocking {
+        val original = testDevice(id = "roku:manual", ipAddress = "192.168.1.10")
+        val replacement = testDevice(id = "roku:serial", ipAddress = "192.168.1.30")
+        val delivered = mutableListOf<RegisteredDevice>()
+        var saved: RegisteredDevice? = replacement
+        val gateway = object : RokuEcpGateway {
+            override suspend fun send(device: RegisteredDevice, command: RemoteCommand): Result<Unit> {
+                delivered += device
+                return Result.success(Unit)
+            }
+
+            override suspend fun queryDeviceInfo(device: RegisteredDevice): RokuDeviceInfo = error("Unexpected probe")
+            override suspend fun queryActiveApp(device: RegisteredDevice): ActiveApp? = error("Unexpected probe")
+            override suspend fun queryApps(device: RegisteredDevice): List<RokuApp> = error("Unexpected probe")
+        }
+        val coordinator = RokuConnectionCoordinator(gateway, rescan = { 0 }, lookup = { saved })
+
+        assertTrue(coordinator.sendWithRecovery(original, RemoteCommand.Home).isSuccess)
+        saved = null
+        assertTrue(coordinator.sendWithRecovery(original, RemoteCommand.Home).isFailure)
+        assertEquals(listOf(replacement), delivered)
+    }
+
+    @Test
     fun sendWithRecovery_retrySafeCommandResendsAfterRescan() = runBlocking {
         var sendAttempts = 0
         var scanCalls = 0

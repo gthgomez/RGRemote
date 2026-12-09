@@ -85,7 +85,7 @@ class RokuEcpClient(
         if (cleanMac.length != 12) return
         val macBytes = ByteArray(6)
         for (i in 0 until 6) {
-            macBytes[i] = cleanMac.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            macBytes[i] = cleanMac.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: return
         }
         val payload = ByteArray(6 + 16 * 6)
         for (i in 0 until 6) {

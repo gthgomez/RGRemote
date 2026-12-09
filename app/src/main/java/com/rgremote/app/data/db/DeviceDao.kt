@@ -44,11 +44,18 @@ interface DeviceDao {
     @Query("SELECT * FROM pairing_credentials WHERE deviceId = :deviceId LIMIT 1")
     suspend fun getPairingCredential(deviceId: String): PairingCredentialEntity?
 
-    @Query("SELECT deviceId FROM pairing_credentials")
+    @Query("SELECT deviceId FROM pairing_credentials WHERE LENGTH(TRIM(serverCertificateSha256)) > 0")
     fun observePairedDeviceIds(): Flow<List<String>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPairingCredential(credential: PairingCredentialEntity)
+
+    @Transaction
+    suspend fun savePairingForSavedDevice(credential: PairingCredentialEntity): Boolean {
+        if (getDevice(credential.deviceId) == null) return false
+        upsertPairingCredential(credential)
+        return true
+    }
 
     @Query("DELETE FROM pairing_credentials WHERE deviceId = :deviceId")
     suspend fun deletePairingCredential(deviceId: String)
@@ -57,69 +64,92 @@ interface DeviceDao {
     suspend fun listDevices(): List<DeviceEntity>
 
     @Query(
-        "DELETE FROM devices WHERE id != :keepId AND type = :type " +
+        "SELECT * FROM devices WHERE id != :keepId AND type = :type " +
             "AND ipAddress = :ipAddress AND port = :port"
     )
-    suspend fun deleteDevicesAtEndpointExcept(
+    suspend fun devicesAtEndpointExcept(
         keepId: String,
         type: String,
         ipAddress: String,
         port: Int
+    ): List<DeviceEntity>
+
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE id != :id AND type = 'ROKU_TV' " +
+            "AND ipAddress = :host AND port = :port AND uniqueId NOT LIKE 'manual:%' " +
+            "AND uniqueId != :uniqueId COLLATE NOCASE)"
     )
+    suspend fun hasConflictingRokuAtEndpoint(id: String, host: String, port: Int, uniqueId: String): Boolean
 
     @Query("DELETE FROM devices WHERE id = :deviceId")
     suspend fun deleteDevice(deviceId: String)
 
     @Transaction
-    suspend fun upsertAtEndpointReplacingDuplicates(device: DeviceEntity) {
-        deleteDevicesAtEndpointExcept(
+    suspend fun upsertAtEndpointReplacingDuplicates(
+        device: DeviceEntity,
+        verifiedRokuIdentity: Boolean,
+    ): Map<String, String> {
+        val atEndpoint = devicesAtEndpointExcept(
             keepId = device.id,
             type = device.type,
             ipAddress = device.ipAddress,
             port = device.port
         )
-        val previousHdmiPort = device.hdmiPortMapping ?: getDevice(device.id)?.hdmiPortMapping
-        upsertDevice(device.copy(hdmiPortMapping = previousHdmiPort))
+        // An announcement without an identity must not replace a serial-keyed Roku.
+        if (device.type == "ROKU_TV" && device.isManual &&
+            atEndpoint.any { !it.isManual } && getDevice(device.id) == null
+        ) return emptyMap()
+
+        val previous = getDevice(device.id)
+        val promoted = if (verifiedRokuIdentity) {
+            atEndpoint.filter { old -> canPromoteRokuAtEndpoint(old, device) }
+        } else {
+            emptyList()
+        }
+        val merged = (listOfNotNull(previous) + promoted).fold(device) { incoming, saved ->
+            mergeDiscoveryRow(incoming, saved)
+        }
+        upsertDevice(merged)
+        promoted.forEach { deleteDevice(it.id) }
+        return promoted.associate { it.id to device.id }
     }
 
     @Transaction
-    suspend fun removeDeviceAndDedupe(deviceId: String) {
+    suspend fun removeDeviceAndDedupe(deviceId: String): Map<String, String> {
         deletePairingCredential(deviceId)
         deleteDevice(deviceId)
-        deduplicateStoredDevices()
+        return deduplicateStoredDevices()
     }
 
     @Transaction
-    suspend fun rekeyDeviceIdentity(staleDeviceId: String, replacement: DeviceEntity) {
+    suspend fun rekeyDeviceIdentity(staleDeviceId: String, replacement: DeviceEntity): Boolean {
+        val stale = getDevice(staleDeviceId) ?: return false
+        if (!canPromoteRokuAtEndpoint(stale, replacement)) return false
+        val updated = mergeDiscoveryRow(replacement, stale)
         val existing = getDevice(replacement.id)
         val merged = if (existing == null) {
-            replacement
+            updated
         } else {
             existing.copy(
-                ipAddress = replacement.ipAddress,
-                port = replacement.port,
-                hdmiPortMapping = existing.hdmiPortMapping ?: replacement.hdmiPortMapping,
-                friendlyName = longest(existing.friendlyName, replacement.friendlyName),
-                lastSeenMillis = maxOf(existing.lastSeenMillis, replacement.lastSeenMillis),
-                wifiMac = existing.wifiMac ?: replacement.wifiMac,
-                ethernetMac = existing.ethernetMac ?: replacement.ethernetMac
+                ipAddress = updated.ipAddress,
+                port = updated.port,
+                hdmiPortMapping = existing.hdmiPortMapping ?: updated.hdmiPortMapping,
+                friendlyName = longest(existing.friendlyName, updated.friendlyName),
+                lastSeenMillis = maxOf(existing.lastSeenMillis, updated.lastSeenMillis),
+                wifiMac = existing.wifiMac ?: updated.wifiMac,
+                ethernetMac = existing.ethernetMac ?: updated.ethernetMac
             )
         }
         upsertDevice(merged)
-        if (staleDeviceId != merged.id) {
-            migratePairingCredential(staleDeviceId, merged.id)
-            deletePairingCredential(staleDeviceId)
-            deleteDevice(staleDeviceId)
-        }
+        deleteDevice(staleDeviceId)
+        return true
     }
 
-    /** Removes duplicate rows (same physical TV, different ids after scan/reinstall); returns how many rows were removed. */
+    /** Removes duplicate rows and reports the surviving identity for each removed row. */
     @Transaction
-    suspend fun deduplicateStoredDevices(): Int {
+    suspend fun deduplicateStoredDevices(): Map<String, String> {
         val rows = listDevices()
-        if (rows.isEmpty()) return 0
-
-        var removed = 0
+        val replacements = mutableMapOf<String, String>()
         // Group by physical device identity: real serial number if available, otherwise fallback to IP
         val groups = rows.groupBy { row ->
             val identity = if (row.uniqueId.startsWith("manual:")) {
@@ -154,10 +184,10 @@ interface DeviceDao {
                 migratePairingCredential(stale.id, merged.id)
                 deletePairingCredential(stale.id)
                 deleteDevice(stale.id)
+                replacements[stale.id] = merged.id
             }
-            removed += duplicates.size
         }
-        return removed
+        return replacements
     }
 
     suspend fun migratePairingCredential(fromDeviceId: String, toDeviceId: String) {
@@ -170,6 +200,36 @@ interface DeviceDao {
     private fun longest(left: String, right: String): String =
         if (left.length >= right.length) left else right
 }
+
+private val DeviceEntity.isManual: Boolean get() = uniqueId.startsWith("manual:")
+
+internal fun canPromoteRokuAtEndpoint(stale: DeviceEntity, replacement: DeviceEntity): Boolean {
+    if (stale.id == replacement.id || stale.type != "ROKU_TV" || replacement.type != stale.type ||
+        !stale.isManual || replacement.isManual ||
+        stale.ipAddress != replacement.ipAddress || stale.port != replacement.port
+    ) return false
+
+    val knownMacs = listOf(stale.wifiMac to replacement.wifiMac, stale.ethernetMac to replacement.ethernetMac)
+        .filter { (saved, _) -> !saved.isNullOrBlank() }
+    if (knownMacs.isEmpty()) return true
+    val reportedMacs = knownMacs.filter { (_, reported) -> !reported.isNullOrBlank() }
+    return reportedMacs.isNotEmpty() &&
+        reportedMacs.all { (saved, reported) -> saved.equals(reported, ignoreCase = true) }
+}
+
+internal fun mergeDiscoveryRow(incoming: DeviceEntity, saved: DeviceEntity): DeviceEntity =
+    incoming.copy(
+        friendlyName = if (incoming.friendlyName == "Roku TV ${incoming.ipAddress}" ||
+            incoming.friendlyName == "Google TV ${incoming.ipAddress}"
+        ) {
+            saved.friendlyName
+        } else {
+            incoming.friendlyName
+        },
+        hdmiPortMapping = incoming.hdmiPortMapping ?: saved.hdmiPortMapping,
+        wifiMac = incoming.wifiMac ?: saved.wifiMac,
+        ethernetMac = incoming.ethernetMac ?: saved.ethernetMac,
+    )
 
 private val DEVICE_ROW_COMPARATOR: Comparator<DeviceEntity> =
     compareBy<DeviceEntity> { !it.uniqueId.startsWith("manual:") }

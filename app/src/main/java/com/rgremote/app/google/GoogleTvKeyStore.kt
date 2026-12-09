@@ -30,9 +30,9 @@ import javax.security.auth.x500.X500Principal
 class GoogleTvKeyStore(context: Context) {
     private val filesDir = context.applicationContext.filesDir
 
-    fun ensureClientCredential(deviceId: String): ClientCredential {
-        val alias = aliasFor(deviceId)
+    fun ensureClientCredential(deviceId: String, savedAlias: String? = null): ClientCredential {
         val store = loadAndroidKeyStore()
+        val alias = savedAlias?.takeIf { store.isKeyEntry(it) } ?: aliasFor(deviceId)
         if (!store.containsAlias(alias)) {
             deleteLegacyPemFiles(alias)
             generateAndroidKeyStoreCredential(alias)
@@ -55,12 +55,6 @@ class GoogleTvKeyStore(context: Context) {
 
     fun pairedSslContext(alias: String, serverCertificateSha256: String): SSLContext =
         sslContext(alias = alias, trustManagers = arrayOf(pinnedServerTrustManager(serverCertificateSha256)))
-
-    fun deleteClientCredential(deviceId: String) {
-        val alias = aliasFor(deviceId)
-        loadAndroidKeyStore().deleteEntry(alias)
-        deleteLegacyPemFiles(alias)
-    }
 
     fun certificateFromPem(pem: String): X509Certificate {
         val body = pem

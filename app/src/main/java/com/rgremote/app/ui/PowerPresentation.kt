@@ -11,7 +11,10 @@ internal data class PowerPresentation(
     val isWake: Boolean,
     /** True when Roku power mode is unknown and we are guessing. */
     val isUncertain: Boolean,
-)
+) {
+    fun isEnabled(hasDevice: Boolean, controlsEnabled: Boolean, supportsPowerOff: Boolean): Boolean =
+        hasDevice && (isWake || (controlsEnabled && (command != RemoteCommand.PowerOff || supportsPowerOff)))
+}
 
 /**
  * Resolves the power action for the selected device.
@@ -30,9 +33,12 @@ internal fun resolvePowerPresentation(
     rokuPowerMode: String?,
     connectionStatus: ConnectionStatus,
 ): PowerPresentation {
+    val unreachable = connectionStatus == ConnectionStatus.OFFLINE ||
+        connectionStatus == ConnectionStatus.CONNECTION_FAILED ||
+        connectionStatus == ConnectionStatus.WAKE_UNAVAILABLE
     val shouldWake = RokuPowerMode.displayLabel(rokuPowerMode) == "Standby" ||
             !RokuPowerMode.isLikelyReachable(rokuPowerMode) ||
-            connectionStatus == ConnectionStatus.OFFLINE
+            unreachable
     return when {
         ecosystemType != DeviceType.ROKU_TV -> PowerPresentation(
             command = RemoteCommand.PowerToggle,
@@ -40,7 +46,7 @@ internal fun resolvePowerPresentation(
             isUncertain = false
         )
         // Unknown Roku power mode: dispatch wake, never PowerToggle.
-        rokuPowerMode == null && connectionStatus != ConnectionStatus.OFFLINE -> PowerPresentation(
+        rokuPowerMode == null && !unreachable -> PowerPresentation(
             command = RemoteCommand.PowerOn,
             isWake = true,
             isUncertain = true

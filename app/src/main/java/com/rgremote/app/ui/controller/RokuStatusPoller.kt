@@ -15,6 +15,7 @@ import com.rgremote.app.ui.RokuControlAvailability
 import com.rgremote.app.ui.withDiagnostic
 import com.rgremote.app.ui.withStatus
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -32,15 +33,13 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class DeviceStatusWriter(
     private val getState: () -> RGRemoteUiState,
-    private val updateState: ((RGRemoteUiState) -> RGRemoteUiState) -> Unit
+    private val updateState: ((RGRemoteUiState) -> RGRemoteUiState) -> Unit,
+    private val resolveDeviceId: (String) -> String = { it },
 ) {
     fun writeForDevice(deviceId: String, transform: (RGRemoteUiState) -> RGRemoteUiState) {
         updateState { state ->
-            val stillSelected = state.selectedDeviceId == deviceId ||
-                (
-                    state.selectedDeviceId == null &&
-                        getState().selectedDeviceId == deviceId
-                    )
+            val selectedId = state.selectedDeviceId ?: getState().selectedDeviceId
+            val stillSelected = selectedId?.let(resolveDeviceId) == resolveDeviceId(deviceId)
             if (stillSelected) transform(state) else state
         }
     }
@@ -67,10 +66,12 @@ class RokuStatusPoller(
                 val state = getState()
                 val selected = state.selectedDevice
                 if (selected != null && selected.type == DeviceType.ROKU_TV) {
-                    if (!state.isScanning && !state.isLoadingApps && state.connectionStatus != ConnectionStatus.CHECKING) {
+                    if (!state.isScanning && !state.isLoadingApps) {
                         try {
                             pollRokuStatus(selected)
-                        } catch (e: Exception) {
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
                             // Prevent a single poll failure from killing the loop.
                         }
                     }

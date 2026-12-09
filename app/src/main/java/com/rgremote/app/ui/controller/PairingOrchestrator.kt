@@ -4,6 +4,7 @@ import com.rgremote.app.domain.RegisteredDevice
 import com.rgremote.app.google.GoogleTvPairingManager
 import com.rgremote.app.ui.ConnectionStatus
 import com.rgremote.app.ui.RGRemoteUiState
+import com.rgremote.app.ui.withStatus
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -11,6 +12,7 @@ import kotlinx.coroutines.launch
 class PairingOrchestrator(
     private val scope: CoroutineScope,
     private val pairingManager: GoogleTvPairingManager,
+    private val statusWriter: DeviceStatusWriter,
     private val getState: () -> RGRemoteUiState,
     private val updateState: ((RGRemoteUiState) -> RGRemoteUiState) -> Unit
 ) {
@@ -26,26 +28,19 @@ class PairingOrchestrator(
                 isPairing = true,
                 pairingSessionDeviceId = null,
                 pairingPin = "",
-                connectionStatus = ConnectionStatus.CHECKING,
-                diagnosticMessage = if (isRepairing) "Re-pairing Google TV" else "Starting Google TV pairing",
+                pairingStatusDeviceId = device.id,
+                pairingMessage = if (isRepairing) "Re-pairing Google TV" else "Starting Google TV pairing",
             )
         }
         scope.launch {
             try {
-                if (isRepairing) {
-                    pairingManager.forgetPairing(device.id)
-                } else {
-                    pairingManager.cancelPairing(device.id)
-                }
+                pairingManager.cancelPairing(device.id)
                 pairingManager.startPairing(device)
                     .onSuccess {
                         updateState { state ->
                             state.copy(
                                 pairingSessionDeviceId = device.id,
-                                connectionStatus = ConnectionStatus.NOT_PAIRED,
-                                diagnosticMessage = "Enter the 6-character PIN shown on Google TV",
-                                userFeedback = PAIRING_WINDOW_OPEN_MESSAGE,
-                                showFeedback = true,
+                                pairingMessage = PAIRING_WINDOW_OPEN_MESSAGE,
                             )
                         }
                     }
@@ -53,8 +48,7 @@ class PairingOrchestrator(
                         updateState { state ->
                             state.copy(
                                 pairingSessionDeviceId = null,
-                                connectionStatus = ConnectionStatus.CONNECTION_FAILED,
-                                diagnosticMessage = "Pairing start failed: ${error.message}"
+                                pairingMessage = "Pairing start failed: ${error.message}"
                             )
                         }
                     }
@@ -62,8 +56,7 @@ class PairingOrchestrator(
                 updateState { state ->
                     state.copy(
                         pairingSessionDeviceId = null,
-                        connectionStatus = ConnectionStatus.CONNECTION_FAILED,
-                        diagnosticMessage = "Pairing start failed: ${e.message}"
+                        pairingMessage = "Pairing start failed: ${e.message}"
                     )
                 }
             } finally {
@@ -74,14 +67,14 @@ class PairingOrchestrator(
 
     fun finishPairing(device: RegisteredDevice) {
         if (getState().isPairing) return
+        if (getState().pairingSessionDeviceId != device.id) return
         scope.launch {
             try {
                 val pin = getState().pairingPin
                 updateState {
                     it.copy(
                         isPairing = true,
-                        connectionStatus = ConnectionStatus.CHECKING,
-                        diagnosticMessage = "Completing Google TV pairing",
+                        pairingMessage = "Completing Google TV pairing",
                     )
                 }
                 pairingManager.finishPairing(device, pin)
@@ -90,20 +83,18 @@ class PairingOrchestrator(
                             state.copy(
                                 pairingPin = "",
                                 pairingSessionDeviceId = null,
-                                connectionStatus = ConnectionStatus.PAIRED,
-                                diagnosticMessage = "Google TV paired"
+                                pairingMessage = "Google TV paired"
                             )
                         }
+                        statusWriter.writeForDevice(device.id, withStatus(ConnectionStatus.PAIRED))
                     }
                     .onFailure { error ->
                         val expiredWindow = error.isPairingWindowExpired()
                         updateState { state ->
                             state.copy(
                                 pairingSessionDeviceId = null,
-                                connectionStatus = ConnectionStatus.CONNECTION_FAILED,
-                                diagnosticMessage = "Pairing failed: ${error.message}. Tap Start for a new code.",
-                                userFeedback = if (expiredWindow) PAIRING_WINDOW_EXPIRED_MESSAGE else null,
-                                showFeedback = expiredWindow,
+                                pairingMessage = if (expiredWindow) PAIRING_WINDOW_EXPIRED_MESSAGE
+                                    else "Pairing failed: ${error.message}. Start pairing again for a new code.",
                             )
                         }
                     }

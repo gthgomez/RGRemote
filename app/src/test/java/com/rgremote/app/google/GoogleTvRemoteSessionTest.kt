@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.SocketTimeoutException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -77,6 +78,21 @@ private fun readClientFrames(output: ByteArray): List<ByteArray> {
 }
 
 class GoogleTvRemoteSessionTest {
+    @Test
+    fun sendRunsItsGuardAfterNegotiationAndBeforeWritingTheCommand() {
+        val output = ByteArrayOutputStream()
+        val session = testSession(input = negotiationScript(), output = output)
+        val result = runCatching {
+            session.send(RemoteCommand.Home) {
+                assertTrue(output.size() > 0)
+                error("Adapter shut down")
+            }
+        }
+
+        assertEquals("Adapter shut down", result.exceptionOrNull()?.message)
+        assertFalse(containsKeyCode(output.toByteArray(), GoogleTvRemoteProtocol.KEYCODE_HOME))
+    }
+
     @Test
     fun sendHome_injectsHomeKeyCode() {
         val output = ByteArrayOutputStream()
