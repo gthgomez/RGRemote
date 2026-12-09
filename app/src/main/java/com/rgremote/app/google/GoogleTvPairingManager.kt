@@ -9,7 +9,6 @@ import com.rgremote.app.google.ProtoWire.messageField
 import com.rgremote.app.google.ProtoWire.stringField
 import com.rgremote.app.google.ProtoWire.varintField
 import com.rgremote.app.google.ProtoWire.writeFrame
-import java.io.IOException
 import java.math.BigInteger
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
@@ -38,24 +37,24 @@ class GoogleTvPairingManager(
     suspend fun startPairing(device: RegisteredDevice): Result<Unit> =
         runCatching {
             withContext(Dispatchers.IO) {
-                val credential = keyStore.ensureClientCredential(device.id)
+                val savedAlias = registry.getCredential(device.id)?.keyAlias
+                val credential = keyStore.ensureClientCredential(device.id, savedAlias)
                 val socket = keyStore.pairingSslContext(credential.alias)
                     .socketFactory
                     .createSocket() as SSLSocket
-                try {
+                val session = try {
                     socket.connect(
                         java.net.InetSocketAddress(device.ipAddress, PAIRING_PORT),
                         PAIRING_CONNECT_TIMEOUT_MILLIS
                     )
-                } catch (error: IOException) {
+                    socket.soTimeout = 15_000
+                    Log.d(TAG, "Starting TLS pairing handshake with ${device.ipAddress}:$PAIRING_PORT")
+                    socket.startHandshake()
+                    PairingSession(socket, credential, socket.session.peerCertificates.first() as X509Certificate)
+                } catch (error: Throwable) {
                     runCatching { socket.close() }
                     throw error
                 }
-                socket.soTimeout = 15_000
-                Log.d(TAG, "Starting TLS pairing handshake with ${device.ipAddress}:$PAIRING_PORT")
-                socket.startHandshake()
-                val serverCert = socket.session.peerCertificates.first() as X509Certificate
-                val session = PairingSession(socket, credential, serverCert)
                 val replacedSession = addSession(device.id, session)
                 replacedSession?.close()
                 // Expiry watchdog: if the user abandons pairing (never finishes the PIN),
@@ -96,12 +95,6 @@ class GoogleTvPairingManager(
         removeSession(deviceId)?.close()
     }
 
-    suspend fun forgetPairing(deviceId: String) {
-        cancelPairing(deviceId)
-        registry.deleteCredential(deviceId)
-        keyStore.deleteClientCredential(deviceId)
-    }
-
     suspend fun finishPairing(device: RegisteredDevice, pin: String): Result<Unit> =
         runCatching {
             withContext(Dispatchers.IO) {
@@ -116,7 +109,7 @@ class GoogleTvPairingManager(
                     Log.d(TAG, "Sending pairing secret")
                     it.output.writeFrame(outer(secretMessage(secret)))
                     expectOk(it.input, expectedField = FIELD_SECRET_ACK)
-                    registry.saveCredential(
+                    val saved = registry.saveCredential(
                         PairingCredentialEntity(
                             deviceId = device.id,
                             keyAlias = it.credential.alias,
@@ -126,6 +119,7 @@ class GoogleTvPairingManager(
                             pairedAtMillis = System.currentTimeMillis()
                         )
                     )
+                    check(saved) { "Google TV was removed before pairing completed" }
                 }
             }
         }

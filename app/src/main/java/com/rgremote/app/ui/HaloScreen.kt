@@ -116,19 +116,18 @@ internal fun HaloRemoteScreen(
         null
     }
     val power = resolvePowerPresentation(ecosystem.type, rokuPowerMode, state.connectionStatus)
-    val powerOffEnabled = selected != null &&
-            (ecosystem.type != com.rgremote.app.domain.DeviceType.ROKU_TV ||
-                state.selectedRokuControls.supportsPowerOff != false)
-    val powerEnabled = if (power.isWake) selected != null else powerOffEnabled
+    val powerEnabled = power.isEnabled(
+        hasDevice = selected != null,
+        controlsEnabled = controlsEnabled,
+        supportsPowerOff = state.selectedRokuControls.supportsPowerOff != false,
+    )
 
     var showSwitcher by remember { mutableStateOf(false) }
     var showMoreControls by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var dpadGeneration by remember { mutableStateOf(0L) }
 
-    // Screen-wide "awake" state: any touch anywhere wakes the secondary
-    // controls (+/- rail, glass dock); after ScreenAwakeLingerMillis of no
-    // touch they fade. The dock dims and stops responding while asleep.
+    // Touch reveals the volume rail briefly. The primary dock stays available.
     var controlsAwake by remember { mutableStateOf(true) }
     var awakeHideJob by remember { mutableStateOf<Job?>(null) }
     val wakeScope = rememberCoroutineScope()
@@ -221,7 +220,6 @@ internal fun HaloRemoteScreen(
             Spacer(Modifier.weight(0.4f))
             GlassActionDock(
                 enabled = controlsEnabled,
-                awake = controlsAwake,
                 power = power,
                 powerEnabled = powerEnabled,
                 onBack = { onCommand(RemoteCommand.Back) },

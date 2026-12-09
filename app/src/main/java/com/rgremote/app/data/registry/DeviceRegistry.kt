@@ -7,20 +7,33 @@ import com.rgremote.app.domain.DeviceType
 import com.rgremote.app.domain.HdmiPort
 import com.rgremote.app.domain.RegisteredDevice
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 
 class DeviceRegistry(private val dao: DeviceDao) {
+    private val replacements = MutableStateFlow<Map<String, String>>(emptyMap())
+    val replacedDeviceIds = replacements.asStateFlow()
     val devices: Flow<List<RegisteredDevice>> =
         dao.observeDevices().map { rows -> rows.map { it.toDomain() } }
 
     val pairedDeviceIds: Flow<Set<String>> =
         dao.observePairedDeviceIds().map { ids -> ids.toSet() }
 
-    suspend fun getDevice(id: String): RegisteredDevice? =
-        dao.getDevice(id)?.toDomain()
+    suspend fun getDevice(id: String): RegisteredDevice? {
+        dao.getDevice(id)?.let { return it.toDomain() }
+        val resolved = resolveDeviceId(id)
+        return if (resolved != id) dao.getDevice(resolved)?.toDomain() else null
+    }
 
-    suspend fun upsertDiscoveredDevice(device: RegisteredDevice) {
-        dao.upsertAtEndpointReplacingDuplicates(device.toEntity())
+    fun resolveDeviceId(id: String): String = resolveReplacement(id, replacements.value)
+
+    suspend fun hasConflictingRokuAtEndpoint(device: RegisteredDevice): Boolean =
+        dao.hasConflictingRokuAtEndpoint(device.id, device.ipAddress, device.port, device.uniqueId)
+
+    suspend fun upsertDiscoveredDevice(device: RegisteredDevice, verifiedRokuIdentity: Boolean = false) {
+        recordReplacements(dao.upsertAtEndpointReplacingDuplicates(device.toEntity(), verifiedRokuIdentity))
         // dedupeStoredDevices() is intentionally NOT called here.
         // It is an O(n) full-table scan; calling it per upsert causes excessive DB churn
         // during SSDP floods. The ViewModel runs a single debounced dedupe after each
@@ -33,17 +46,23 @@ class DeviceRegistry(private val dao: DeviceDao) {
      * and deletes the stale row in a single transaction.
      */
     suspend fun rekeyDevice(staleDeviceId: String, replacement: RegisteredDevice): RegisteredDevice {
-        dao.rekeyDeviceIdentity(staleDeviceId, replacement.toEntity())
+        if (dao.rekeyDeviceIdentity(staleDeviceId, replacement.toEntity())) {
+            recordReplacements(mapOf(staleDeviceId to replacement.id))
+        }
         return dao.getDevice(replacement.id)?.toDomain() ?: replacement
     }
 
     suspend fun removeDevice(deviceId: String) {
-        dao.removeDeviceAndDedupe(deviceId)
+        recordReplacements(dao.removeDeviceAndDedupe(deviceId))
     }
 
     /** Removes duplicate rows (same physical TV, different ids after scan/reinstall); returns how many rows were removed. */
     suspend fun dedupeStoredDevices(): Int =
-        dao.deduplicateStoredDevices()
+        dao.deduplicateStoredDevices().also(::recordReplacements).size
+
+    private fun recordReplacements(ids: Map<String, String>) {
+        if (ids.isNotEmpty()) replacements.update { it + ids }
+    }
 
     suspend fun setHdmiMapping(deviceId: String, port: HdmiPort?) {
         dao.setHdmiMapping(deviceId, port?.name)
@@ -79,13 +98,21 @@ class DeviceRegistry(private val dao: DeviceDao) {
     suspend fun getCredential(deviceId: String): PairingCredentialEntity? =
         dao.getPairingCredential(deviceId)
 
-    suspend fun saveCredential(credential: PairingCredentialEntity) {
-        dao.upsertPairingCredential(credential)
-    }
+    suspend fun saveCredential(credential: PairingCredentialEntity): Boolean =
+        dao.savePairingForSavedDevice(credential)
 
     suspend fun deleteCredential(deviceId: String) {
         dao.deletePairingCredential(deviceId)
     }
+}
+
+internal fun resolveReplacement(id: String, replacements: Map<String, String>): String {
+    var current = id
+    val visited = mutableSetOf<String>()
+    while (visited.add(current)) {
+        current = replacements[current] ?: return current
+    }
+    return id
 }
 
 private fun DeviceEntity.toDomain(): RegisteredDevice =

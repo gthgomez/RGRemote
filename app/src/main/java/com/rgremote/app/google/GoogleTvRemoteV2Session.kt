@@ -71,7 +71,7 @@ internal class GoogleTvRemoteV2Session(
     private var sentInitialFallback = false
     private var negotiated = false
 
-    fun send(command: RemoteCommand) {
+    fun send(command: RemoteCommand, beforeWrite: () -> Unit = {}) {
         if (!negotiated) {
             negotiateUntilStarted()
             negotiated = true
@@ -79,6 +79,7 @@ internal class GoogleTvRemoteV2Session(
             drainServerMessages()
         }
         requireFeature(command.requiredFeature())
+        beforeWrite()
         output.writeFrame(command.toRemoteMessage())
         drainServerMessages()
     }

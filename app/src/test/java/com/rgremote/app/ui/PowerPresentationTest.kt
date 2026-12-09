@@ -10,6 +10,23 @@ import org.junit.Test
 class PowerPresentationTest {
 
     @Test
+    fun `roku wake stays enabled when navigation is unavailable`() {
+        val presentation = resolvePowerPresentation(DeviceType.ROKU_TV, "On", ConnectionStatus.OFFLINE)
+        assertTrue(presentation.isEnabled(hasDevice = true, controlsEnabled = false, supportsPowerOff = false))
+        assertFalse(presentation.isEnabled(hasDevice = false, controlsEnabled = false, supportsPowerOff = false))
+    }
+
+    @Test
+    fun `power off and toggle require enabled controls`() {
+        val roku = resolvePowerPresentation(DeviceType.ROKU_TV, "On", ConnectionStatus.ONLINE)
+        val google = resolvePowerPresentation(DeviceType.GOOGLE_TV, null, ConnectionStatus.NOT_PAIRED)
+        assertFalse(roku.isEnabled(hasDevice = true, controlsEnabled = false, supportsPowerOff = true))
+        assertFalse(roku.isEnabled(hasDevice = true, controlsEnabled = true, supportsPowerOff = false))
+        assertFalse(google.isEnabled(hasDevice = true, controlsEnabled = false, supportsPowerOff = true))
+        assertTrue(google.isEnabled(hasDevice = true, controlsEnabled = true, supportsPowerOff = false))
+    }
+
+    @Test
     fun `google tv always uses power toggle`() {
         val p = resolvePowerPresentation(DeviceType.GOOGLE_TV, null, ConnectionStatus.ONLINE)
         assertEquals(RemoteCommand.PowerToggle, p.command)

@@ -9,6 +9,7 @@ import com.rgremote.app.R
 import com.rgremote.app.data.apps.AppPinStore
 import com.rgremote.app.data.preferences.RemoteUiPreferences
 import com.rgremote.app.data.registry.DeviceRegistry
+import com.rgremote.app.data.registry.resolveReplacement
 import com.rgremote.app.domain.canonicalDevicesPerType
 import com.rgremote.app.discovery.DiscoveryService
 import com.rgremote.app.domain.ActiveApp
@@ -35,13 +36,14 @@ import com.rgremote.app.ui.controller.DiscoveryCoordinator
 import com.rgremote.app.ui.controller.PairingOrchestrator
 import com.rgremote.app.ui.controller.RokuStatusPoller
 import com.rgremote.app.ui.theme.ThemeMode
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -94,6 +96,8 @@ data class RGRemoteUiState(
     val isPairing: Boolean = false,
     val pairingSessionDeviceId: String? = null,
     val pairingPin: String = "",
+    val pairingStatusDeviceId: String? = null,
+    val pairingMessage: String? = null,
     val launchTarget: String = "",
     val connectionStatus: ConnectionStatus = ConnectionStatus.CHECKING,
     val diagnosticMessage: String? = null,
@@ -114,7 +118,7 @@ data class RGRemoteUiState(
     val inputHintText: String?
         get() = inferredHdmiPort?.let { port -> "Likely input: ${port.displayName} (hint)" }
     val selectedDevice: RegisteredDevice? =
-        devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
+        devices.firstOrNull { it.id == selectedDeviceId }
 
     val rokuDevice: RegisteredDevice? =
         devices.firstOrNull { it.type == DeviceType.ROKU_TV }
@@ -151,6 +155,8 @@ class RGRemoteViewModel(
     private val localState = MutableStateFlow(RGRemoteUiState())
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var selectedTabRestored = false
+    private var rokuChannelsJob: Job? = null
+    private var rokuChannelsRequest = 0
 
     private val rokuConnection = RokuConnectionCoordinator(discoveryService, registry, rokuAdapter)
 
@@ -162,6 +168,7 @@ class RGRemoteViewModel(
     // Extracted Domain Controllers
     private val statusWriter = DeviceStatusWriter(
         getState = { uiState.value },
+        resolveDeviceId = registry::resolveDeviceId,
         updateState = { action -> localState.update(action) }
     )
 
@@ -179,6 +186,7 @@ class RGRemoteViewModel(
     private val pairingOrchestrator = PairingOrchestrator(
         scope = viewModelScope,
         pairingManager = pairingManager,
+        statusWriter = statusWriter,
         getState = { uiState.value },
         updateState = { action -> localState.update(action) }
     )
@@ -190,6 +198,7 @@ class RGRemoteViewModel(
         registry = registry,
         getState = { uiState.value },
         updateState = { action -> localState.update(action) },
+        showFeedback = { message -> feedback.show(message) },
         onRokuDiscovered = { rokuStatusPoller.refreshRokuStatus(it) }
     )
 
@@ -208,9 +217,9 @@ class RGRemoteViewModel(
                 registry.devices,
                 registry.pairedDeviceIds,
                 appPinStore.pinnedApps,
-            ) { devices, pairedIds, pins ->
-                Triple(devices, pairedIds, pins)
-            },
+                registry.replacedDeviceIds,
+                ::DeviceSnapshot,
+            ),
             combine(
                 uiPreferences.showConnectionGuide,
                 uiPreferences.showUtilitiesDock,
@@ -221,13 +230,17 @@ class RGRemoteViewModel(
                 UiSnapshot(showGuide, showUtilities, startupTab, themeMode, state)
             },
         ) { deviceSnapshot, uiSnapshot ->
-            val (devices, pairedIds, pins) = deviceSnapshot
+            val (devices, pairedIds, pins, replacements) = deviceSnapshot
             val (showGuide, showUtilities, startupTab, themeMode, state) = uiSnapshot
             val canonical = devices.canonicalDevicesPerType()
-            val persistedId = uiPreferences.selectedDeviceId
-            val selected = state.selectedDeviceId
-                ?: persistedId?.takeIf { id -> canonical.any { it.id == id } }
-                ?: canonical.firstOrNull()?.id
+            val requestedId = state.selectedDeviceId ?: uiPreferences.selectedDeviceId
+            val selected = resolveSelectedDeviceId(requestedId, canonical, replacements)
+            val selectedGoogle = canonical.any { it.id == selected && it.type == DeviceType.GOOGLE_TV }
+            val selectedStatus = if (selectedGoogle && state.connectionStatus == ConnectionStatus.CHECKING) {
+                if (selected in pairedIds) ConnectionStatus.PAIRED else ConnectionStatus.NOT_PAIRED
+            } else {
+                state.connectionStatus
+            }
             val restoredTab = if (selectedTabRestored) state.selectedTab else {
                 selectedTabRestored = true
                 uiPreferences.selectedTab ?: RemoteTab.REMOTE
@@ -239,6 +252,7 @@ class RGRemoteViewModel(
                 googleDevices = canonical.filter { it.type == DeviceType.GOOGLE_TV },
                 pinnedApps = pins,
                 selectedDeviceId = selected,
+                connectionStatus = selectedStatus,
                 selectedTab = restoredTab,
                 setupIncomplete = canonical.isEmpty() ||
                     canonical.any { it.type == DeviceType.GOOGLE_TV && it.id !in pairedIds },
@@ -247,6 +261,11 @@ class RGRemoteViewModel(
                 startupScreen = startupTab,
                 themeMode = themeMode,
             )
+        }
+        .onEach { state ->
+            if (localState.value.selectedDeviceId == null && uiPreferences.selectedDeviceId == null) {
+                state.selectedDeviceId?.let(uiPreferences::setSelectedDeviceId)
+            }
         }
         .onStart {
             startForegroundPolling()
@@ -259,11 +278,14 @@ class RGRemoteViewModel(
     init {
         viewModelScope.launch { registry.dedupeStoredDevices() }
         viewModelScope.launch {
-            val persistedId = uiPreferences.selectedDeviceId ?: return@launch
-            val devices = registry.devices.first()
-            if (devices.none { it.id == persistedId }) {
-                val canonical = devices.canonicalDevicesPerType()
-                uiPreferences.setSelectedDeviceId(canonical.firstOrNull()?.id)
+            registry.replacedDeviceIds.collect { replacements ->
+                val requested = localState.value.selectedDeviceId ?: uiPreferences.selectedDeviceId
+                    ?: return@collect
+                val resolved = resolveReplacement(requested, replacements)
+                if (resolved != requested) {
+                    uiPreferences.setSelectedDeviceId(resolved)
+                    localState.update { it.copy(selectedDeviceId = resolved) }
+                }
             }
         }
         discoveryService.saveAsync = { device ->
@@ -348,13 +370,11 @@ class RGRemoteViewModel(
     fun removeSavedDevice(deviceId: String) {
         viewModelScope.launch {
             registry.removeDevice(deviceId)
+            val selectedId = localState.value.selectedDeviceId ?: uiPreferences.selectedDeviceId
+            if (selectedId != deviceId) return@launch feedback.show("Removed saved device")
+            uiPreferences.setSelectedDeviceId(null)
             localState.update { state ->
-                if (state.selectedDeviceId == deviceId) {
-                    uiPreferences.setSelectedDeviceId(null)
-                    state.copy(selectedDeviceId = null, connectionStatus = ConnectionStatus.CHECKING, diagnosticMessage = null)
-                } else {
-                    state.copy(selectedDeviceId = state.selectedDeviceId)
-                }
+                state.copy(selectedDeviceId = null, connectionStatus = ConnectionStatus.CHECKING, diagnosticMessage = null)
             }
             feedback.show("Removed saved device")
         }
@@ -397,6 +417,7 @@ class RGRemoteViewModel(
     fun selectDevice(deviceId: String) {
         localState.update { it.copy(
             selectedDeviceId = deviceId,
+            connectionStatus = ConnectionStatus.CHECKING,
             rokuApps = emptyList(),
             activeApp = null,
             diagnosticMessage = null,
@@ -464,31 +485,40 @@ class RGRemoteViewModel(
     }
 
     fun refreshRokuChannels() {
-        val roku = uiState.value.rokuDevice ?: return feedback.show("Add a Roku TV first")
-        viewModelScope.launch {
-            localState.update { it.copy(isLoadingApps = true, connectionStatus = ConnectionStatus.CHECKING, diagnosticMessage = "Refreshing Roku channels") }
-            rokuConnection.queryApps(roku)
-                .onSuccess { apps ->
+        val roku = uiState.value.selectedDevice?.takeIf { it.type == DeviceType.ROKU_TV }
+            ?: return feedback.show("Select a Roku TV first")
+        refreshRokuChannelsFor(roku)
+    }
+
+    private fun refreshRokuChannelsFor(roku: RegisteredDevice) {
+        val request = ++rokuChannelsRequest
+        rokuChannelsJob?.cancel()
+        rokuChannelsJob = viewModelScope.launch {
+            localState.update { it.copy(isLoadingApps = true) }
+            try {
+                rokuConnection.queryApps(roku).onSuccess { apps ->
                     registry.markCommandSuccess(roku)
-                    localState.update {
+                    if (request != rokuChannelsRequest) return@onSuccess
+                    statusWriter.writeForDevice(roku.id) {
                         it.copy(
                             rokuApps = apps.sortedBy { app -> app.name.lowercase() },
-                            isLoadingApps = false,
                             connectionStatus = ConnectionStatus.ONLINE,
                             diagnosticMessage = "Found ${apps.size} Roku channel(s)",
                         )
                     }
-                }
-                .onFailure { error ->
+                }.onFailure { error ->
                     registry.markCommandFailure(roku)
-                    localState.update {
+                    if (request != rokuChannelsRequest) return@onFailure
+                    statusWriter.writeForDevice(roku.id) {
                         it.copy(
-                            isLoadingApps = false,
                             connectionStatus = ConnectionStatus.CONNECTION_FAILED,
                             diagnosticMessage = "Roku channel refresh failed: ${error.displayMessage()}",
                         )
                     }
                 }
+            } finally {
+                if (request == rokuChannelsRequest) localState.update { it.copy(isLoadingApps = false) }
+            }
         }
     }
 
@@ -660,7 +690,7 @@ class RGRemoteViewModel(
         when (state.selectedTab) {
             RemoteTab.APPS -> {
                 if (device.type == DeviceType.ROKU_TV && state.rokuApps.isEmpty()) {
-                    refreshRokuChannels()
+                    refreshRokuChannelsFor(device)
                 }
             }
             else -> { /* REMOTE and SETTINGS tabs don't need per-device refresh on switch */ }
@@ -722,7 +752,7 @@ class RGRemoteViewModel(
             it.copy(isProbingManualDevice = true, manualProbeMessage = "Checking ${endpoint.host}...")
         }
         try {
-            rokuConnection.probeDeviceInfo(probeDevice)
+            rokuConnection.probeDeviceInfo(probeDevice, saved = false)
                 .onSuccess { info ->
                     val uniqueId = info.serialNumber ?: probeDevice.uniqueId
                     val device = probeDevice.copy(
@@ -736,8 +766,13 @@ class RGRemoteViewModel(
                         wifiMac = info.wifiMac,
                         ethernetMac = info.ethernetMac
                     )
-                    registry.upsertDiscoveredDevice(device)
+                    registry.upsertDiscoveredDevice(device, verifiedRokuIdentity = !info.serialNumber.isNullOrBlank())
+                    if (registry.getDevice(device.id)?.id != device.id) {
+                        feedback.show("This address is already saved. Select that Roku from Saved TVs.")
+                        return@onSuccess
+                    }
                     discoveryCoordinator.requestDedupe()
+                    uiPreferences.setSelectedDeviceId(device.id)
                     localState.update {
                         it.copy(
                             selectedDeviceId = device.id,
@@ -768,6 +803,7 @@ class RGRemoteViewModel(
         )
         registry.upsertDiscoveredDevice(device)
         discoveryCoordinator.requestDedupe()
+        uiPreferences.setSelectedDeviceId(device.id)
         localState.update {
             it.copy(
                 selectedDeviceId = device.id,
@@ -811,6 +847,24 @@ class RGRemoteViewModel(
         private const val GOOGLE_TV_NOT_PAIRED_MESSAGE = "Google TV is not paired. Start pairing to connect."
     }
 }
+
+internal fun resolveSelectedDeviceId(
+    requestedId: String?,
+    devices: List<RegisteredDevice>,
+    replacements: Map<String, String>,
+): String? {
+    if (requestedId == null) return devices.firstOrNull()?.id
+    if (devices.any { it.id == requestedId }) return requestedId
+    val replacement = resolveReplacement(requestedId, replacements)
+    return replacement.takeIf { id -> devices.any { it.id == id } }
+}
+
+private data class DeviceSnapshot(
+    val devices: List<RegisteredDevice>,
+    val pairedIds: Set<String>,
+    val pins: List<AppLaunchTarget>,
+    val replacements: Map<String, String>,
+)
 
 /** Snapshot of the UI-preference flows combined with the local UI state. */
 private data class UiSnapshot(

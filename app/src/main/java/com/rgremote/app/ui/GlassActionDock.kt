@@ -1,7 +1,5 @@
 package com.rgremote.app.ui
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,7 +19,6 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -35,9 +32,6 @@ import com.rgremote.app.ui.theme.HaloSpec
 import com.rgremote.app.ui.theme.ringGradientColors
 import com.rgremote.app.ui.theme.LocalHaloColors
 
-private const val DisabledAlpha = 0.35f
-private const val AsleepAlpha = 0f
-
 /**
  * The mockup's segmented glass dock: Back | Home | Power in one floating
  * capsule with hairline separators and circular icon wells.
@@ -45,8 +39,6 @@ private const val AsleepAlpha = 0f
 @Composable
 internal fun GlassActionDock(
     enabled: Boolean,
-    /** False when the screen is idle: the dock dims and stops responding. */
-    awake: Boolean,
     power: PowerPresentation,
     powerEnabled: Boolean,
     onBack: () -> Unit,
@@ -56,28 +48,16 @@ internal fun GlassActionDock(
 ) {
     val halo = LocalHaloColors.current
     val shape = RoundedCornerShape(HaloSpec.DockHeightDp.dp / 2)
-    val dockAlpha by animateFloatAsState(
-        targetValue = when {
-            !enabled -> DisabledAlpha
-            awake -> 1f
-            else -> AsleepAlpha
-        },
-        animationSpec = tween(durationMillis = 300),
-        label = "dockAwake"
-    )
     Row(
         modifier = modifier
             .height(HaloSpec.DockHeightDp.dp)
-            // alpha BEFORE background/border so the whole capsule (not just
-            // the icons) fades — drawing after alpha() escapes the layer.
-            .alpha(dockAlpha)
             .background(halo.dockFill, shape)
             .border(1.dp, halo.dockBorder, shape),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceEvenly
     ) {
         DockSegment(
-            enabled = enabled && awake,
+            enabled = enabled,
             onAction = onBack,
             contentDescription = stringResource(R.string.remote_back)
         ) {
@@ -90,7 +70,7 @@ internal fun GlassActionDock(
         }
         DockSeparator()
         DockSegment(
-            enabled = enabled && awake,
+            enabled = enabled,
             onAction = onHome,
             contentDescription = stringResource(R.string.remote_home)
         ) {
@@ -108,7 +88,7 @@ internal fun GlassActionDock(
             else -> MaterialTheme.colorScheme.error
         }
         DockSegment(
-            enabled = enabled && awake && powerEnabled,
+            enabled = powerEnabled,
             onAction = onPower,
             contentDescription = if (power.isWake) {
                 stringResource(R.string.remote_wake)

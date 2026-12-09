@@ -94,16 +94,18 @@ class DeviceCommandExecutor(
         if (commands.isEmpty()) return
         val device = getState().selectedDevice ?: return feedback.show("No selected device")
         enqueueCommand {
-            commands.forEach { command ->
-                if (sendTo(device, command).isSuccess) {
-                    onCommandSuccess(device, command)
-                }
+            for (command in commands) {
+                if (sendTo(device, command).isFailure) break
+                onCommandSuccess(device, command)
             }
         }
     }
 
     fun switchTvInput(port: HdmiPort) {
-        val roku = getState().rokuDevice ?: return feedback.show("Add a Roku TV first")
+        val state = getState()
+        val selected = state.selectedDevice ?: return feedback.show("No selected device")
+        val roku = selected.takeIf { it.type == DeviceType.ROKU_TV }
+            ?: state.rokuDevice ?: return feedback.show("Add a Roku TV first")
         enqueueCommand {
             if (sendTo(roku, RemoteCommand.SetInput(port)).isSuccess) {
                 delay(500)
@@ -113,10 +115,14 @@ class DeviceCommandExecutor(
     }
 
     suspend fun sendTo(
-        device: RegisteredDevice,
+        requestedDevice: RegisteredDevice,
         command: RemoteCommand,
         showFeedback: Boolean = true,
     ): Result<Unit> {
+        val device = registry.getDevice(requestedDevice.id) ?: run {
+            if (showFeedback) feedback.show("${requestedDevice.friendlyName} is no longer saved")
+            return Result.failure(IllegalStateException("The target TV is no longer saved"))
+        }
         val controls = getState().rokuControlsByDeviceId[device.id] ?: RokuControlAvailability()
         if (device.type == DeviceType.ROKU_TV && !controls.supports(command)) {
             statusWriter.writeForDevice(device.id, withStatus(ConnectionStatus.WAKE_UNAVAILABLE))
@@ -129,6 +135,7 @@ class DeviceCommandExecutor(
             DeviceType.ROKU_TV -> rokuConnection.sendWithRecovery(device, command)
             DeviceType.GOOGLE_TV -> googleTvAdapter.send(device, command)
         }
+        (result.exceptionOrNull() as? CancellationException)?.let { throw it }
         return result
             .onSuccess {
                 registry.markCommandSuccess(device)

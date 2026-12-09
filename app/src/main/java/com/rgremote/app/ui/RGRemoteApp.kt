@@ -209,7 +209,7 @@ private fun RGRemoteScreen(
     onDpadRepeat: (DpadDirection, Long) -> Unit,
     onEndDpadSequence: () -> Unit,
 ) {
-    var showGoogleTvSetupDialog by rememberSaveable { mutableStateOf(false) }
+    var googleSetupDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingGoogleTvApp by remember { mutableStateOf<AppLaunchTarget?>(null) }
     var showGoogleTvAppDialog by rememberSaveable { mutableStateOf(false) }
     var showManualDeviceDialog by rememberSaveable { mutableStateOf(false) }
@@ -222,7 +222,16 @@ private fun RGRemoteScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val manualProbeProgressFallback = stringResource(R.string.manual_probe_progress_fallback)
     val manualAddFailedFallback = stringResource(R.string.manual_add_failed_fallback)
-    val googleTv = state.googleTvDevice
+    val googleTv = state.googleDevices.firstOrNull { it.id == googleSetupDeviceId }
+    val openGoogleTvSetup: () -> Unit = {
+        val target = state.selectedDevice?.takeIf { it.type == DeviceType.GOOGLE_TV }
+            ?: state.googleTvDevice
+        if (target != null) {
+            onSelect(target.id)
+            googleSetupDeviceId = target.id
+            if (target.id !in state.pairedDeviceIds) onStartPairing(target)
+        }
+    }
     val ecosystem = rememberEcosystemStyle(state.selectedDevice?.type)
     val accent by animateColorAsState(
         targetValue = ecosystem.primary,
@@ -445,15 +454,7 @@ private fun RGRemoteScreen(
                                 onOpenManualDevice = { showManualDeviceDialog = true },
                                 onRefreshStatus = onRefreshStatus,
                                 onRefreshRokuChannels = onRefreshRokuChannels,
-                                onOpenGoogleTvSetup = {
-                                    state.googleTvDevice?.let { google ->
-                                        onSelect(google.id)
-                                        showGoogleTvSetupDialog = true
-                                        if (!state.pairedDeviceIds.contains(google.id)) {
-                                            onStartPairing(google)
-                                        }
-                                    }
-                                },
+                                onOpenGoogleTvSetup = openGoogleTvSetup,
                                 onResetAppPins = onResetAppPins,
                                 onOpenApps = { onSelectTab(RemoteTab.APPS) },
                                 onSetShowConnectionGuide = onSetShowConnectionGuide,
@@ -474,11 +475,11 @@ private fun RGRemoteScreen(
         }
     }
 
-    if (showGoogleTvSetupDialog && googleTv != null) {
+    if (googleTv != null) {
         GoogleTvSetupDialog(
             state = state,
             google = googleTv,
-            onDismiss = { showGoogleTvSetupDialog = false },
+            onDismiss = { googleSetupDeviceId = null },
             onSetMapping = { port -> onSetMapping(googleTv, port) },
             onPairingPinChange = onPairingPinChange,
             onStartPairing = { onStartPairing(googleTv) },
@@ -540,14 +541,8 @@ private fun RGRemoteScreen(
                 showManualDeviceDialog = true
             },
             onOpenGoogleTvSetup = {
-                state.googleTvDevice?.let { google ->
-                    onSelect(google.id)
-                    showSetupGuideDialog = false
-                    showGoogleTvSetupDialog = true
-                    if (!state.pairedDeviceIds.contains(google.id)) {
-                        onStartPairing(google)
-                    }
-                }
+                showSetupGuideDialog = false
+                openGoogleTvSetup()
             }
         )
     }
@@ -1836,13 +1831,9 @@ private fun GoogleTvSetupDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(
-                    text = if (isPaired) {
-                        stringResource(R.string.gtsetup_paired_msg)
-                    } else if (sessionStarted) {
-                        stringResource(R.string.gtsetup_session_msg)
-                    } else {
-                        stringResource(R.string.gtsetup_start_msg)
-                    },
+                    text = state.pairingMessage?.takeIf { state.pairingStatusDeviceId == google.id }
+                        ?: if (isPaired) stringResource(R.string.gtsetup_paired_msg)
+                        else stringResource(R.string.gtsetup_start_msg),
                     style = MaterialTheme.typography.bodyMedium,
                     color = SecondaryText
                 )

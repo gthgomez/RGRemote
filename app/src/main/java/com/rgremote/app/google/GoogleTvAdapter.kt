@@ -1,6 +1,7 @@
 package com.rgremote.app.google
 
 import com.rgremote.app.data.registry.DeviceRegistry
+import com.rgremote.app.data.db.PairingCredentialEntity
 import com.rgremote.app.domain.RegisteredDevice
 import com.rgremote.app.domain.RemoteAdapter
 import com.rgremote.app.domain.RemoteCommand
@@ -36,13 +37,11 @@ class GoogleTvAdapter(
     override suspend fun send(device: RegisteredDevice, command: RemoteCommand): Result<Unit> =
         runCatching {
             check(!isShutdown) { "Google TV adapter is shut down" }
-            val credential = registry.getCredential(device.id)
-                ?: throw IOException("Google TV is not paired yet")
-            val serverPin = credential.serverCertificateSha256
-                ?: throw IOException("Google TV credential predates certificate pinning; re-pair the device")
             withContext(Dispatchers.IO) {
                 sessionMutex.withLock {
-                    sendWithSessionCache(device, credential.keyAlias, serverPin, command)
+                    val credential = registry.getCredential(device.id)
+                        ?: throw IOException("Google TV is not paired yet")
+                    sendWithSessionCache(device, credential, command)
                 }
             }
         }
@@ -57,16 +56,15 @@ class GoogleTvAdapter(
      */
     private fun sendWithSessionCache(
         device: RegisteredDevice,
-        keyAlias: String,
-        serverPin: String,
+        credential: PairingCredentialEntity,
         command: RemoteCommand,
     ) {
         val existing = cachedSession
         if (existing != null) {
-            val stale = existing.deviceId != device.id || existing.socket.isClosed || existing.isIdleExpired()
+            val stale = !existing.matches(device, credential) || existing.socket.isClosed || existing.isIdleExpired()
             if (!stale) {
                 try {
-                    existing.session.send(command)
+                    existing.session.send(command) { checkActive() }
                     existing.touch()
                     return
                 } catch (_: IOException) {
@@ -82,7 +80,9 @@ class GoogleTvAdapter(
         if (isShutdown) {
             throw IllegalStateException("Google TV adapter is shut down")
         }
-        val sslContext = keyStore.pairedSslContext(keyAlias, serverPin)
+        val serverPin = credential.serverCertificateSha256
+            ?: throw IOException("Google TV credential predates certificate pinning; re-pair the device")
+        val sslContext = keyStore.pairedSslContext(credential.keyAlias, serverPin)
         val socket = sslContext.socketFactory.createSocket() as SSLSocket
         try {
             socket.soTimeout = READ_TIMEOUT_MILLIS
@@ -97,16 +97,26 @@ class GoogleTvAdapter(
                 drainTimeoutMillis = TLS_DRAIN_TIMEOUT_MILLIS,
             )
             val session = GoogleTvRemoteV2Session(transport)
-            val fresh = CachedSession(device.id, socket, session)
-            session.send(command)   // negotiate + send; only cache on success
+            val fresh = CachedSession(device, credential, socket, session)
+            session.send(command) { checkActive() }
             fresh.touch()
             cachedSession = fresh
+            // Shutdown may have timed out waiting for the handshake. In that case
+            // it could only close a previous cache entry.
+            if (isShutdown) {
+                cachedSession = null
+                fresh.closeQuietly()
+            }
         } catch (error: Throwable) {
             // Any throwable must release the connected socket (e.g., a RuntimeException
             // during negotiation), not just IOException, or the socket leaks.
             runCatching { socket.close() }
             throw error
         }
+    }
+
+    private fun checkActive() {
+        check(!isShutdown) { "Google TV adapter is shut down" }
     }
 
     /**
@@ -175,11 +185,19 @@ class GoogleTvAdapter(
     }
 
     private class CachedSession(
-        val deviceId: String,
+        private val device: RegisteredDevice,
+        private val credential: PairingCredentialEntity,
         val socket: SSLSocket,
         val session: GoogleTvRemoteV2Session,
     ) {
         private var lastUsedMillis: Long = System.currentTimeMillis()
+        val deviceId: String get() = device.id
+
+        fun matches(target: RegisteredDevice, pairing: PairingCredentialEntity): Boolean =
+            device.id == target.id && device.ipAddress == target.ipAddress && device.port == target.port &&
+                credential.keyAlias == pairing.keyAlias &&
+                credential.serverCertificateSha256 == pairing.serverCertificateSha256 &&
+                credential.pairedAtMillis == pairing.pairedAtMillis
 
         /** Updates the last-used timestamp so the idle timer resets on each command. */
         fun touch() {

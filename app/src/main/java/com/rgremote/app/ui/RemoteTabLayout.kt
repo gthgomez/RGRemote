@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.rgremote.app.R
 import com.rgremote.app.domain.AppLaunchTarget
+import com.rgremote.app.domain.DeviceType
 import com.rgremote.app.domain.DpadDirection
 import com.rgremote.app.domain.HdmiPort
 import com.rgremote.app.domain.RemoteCommand
@@ -72,7 +73,10 @@ internal fun RemoteTabLayout(
     // CHECKING and NOT_PAIRED must never look ready (docs/ui-target.md chip states).
     val controlsUnavailable = state.connectionStatus == ConnectionStatus.CHECKING ||
             state.connectionStatus == ConnectionStatus.NOT_PAIRED
-    val controlsEnabled = state.selectedDevice != null && !deviceDown && !controlsUnavailable
+    val selected = state.selectedDevice
+    val pairedGoogleTv = selected?.type == DeviceType.GOOGLE_TV && selected.id in state.pairedDeviceIds
+    // A paired Google TV can retry through its normal controls after a connection failure.
+    val controlsEnabled = selected != null && (!deviceDown || pairedGoogleTv) && !controlsUnavailable
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         if (maxWidth >= TwoPaneMinWidth) {
