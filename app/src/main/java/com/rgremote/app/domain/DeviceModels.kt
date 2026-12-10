@@ -119,6 +119,15 @@ data class GoogleTvStatus(
 
 interface RemoteAdapter {
     suspend fun send(device: RegisteredDevice, command: RemoteCommand): Result<Unit>
+    suspend fun sendChecked(
+        device: RegisteredDevice,
+        command: RemoteCommand,
+        beforeWrite: suspend () -> Unit,
+    ): Result<Unit> {
+        beforeWrite()
+        return send(device, command)
+    }
+
     fun invalidateSession(deviceId: String? = null) {}
     fun shutdown() {}
 }

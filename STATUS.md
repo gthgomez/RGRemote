@@ -1,56 +1,36 @@
 # RGRemote Status
 
-**Last verified:** 2026-08-01
-**Status:** usable
-**Confidence:** high
+RGRemote is a LAN-only Android remote for TCL Roku TVs and compatible Google TV
+devices, including the original Onn target. It uses Compose and retains saved
+devices and pairing metadata in Room. Google TV Remote v2 remains experimental.
 
-## Purpose
+## Reliability status
 
-Personal-use Android remote control application for TCL Roku TVs (stable control plane) and Onn Google TV boxes (isolated experimental Android TV Remote Protocol v2 adapter).
+- Roku SSDP announcements and scans verify serial identity before persistence.
+  Commands require recent identity evidence for the saved endpoint. Network
+  changes and transport failures invalidate that evidence. A conflicting
+  saved identity always requires a fresh probe.
+- Roku wake sends MAC-addressed wake packets before an identity-checked Home
+  request. Directed broadcasts use actual interface prefixes when available.
+  An unreachable TV does not establish that wake is unsupported.
+- Google TV maintains a serialized, endpoint- and credential-bound TLS
+  session. It can reconnect on a recoverable cached-connection failure before
+  writing a command. Once a command may have been written, a link failure is
+  surfaced as uncertain delivery and subsequent commands open a fresh session.
+- HDMI observations are hints. HTTP acceptance and a completed local TLS write
+  do not confirm physical execution.
 
-## Current State
+## Qualification
 
-The app is built as a single-Activity Compose remote with dual control lanes. Roku control handles SSDP discovery and ECP HTTP commands (port 8060). Google TV control is isolated in `google/` using mDNS (`_androidtvremote2._tcp.`), Android Keystore RSA client credentials, 6-character PIN pairing, and TLS sockets (ports 6466/6467). Room DB stores device pairings.
+Use the CI-equivalent command from the repo root.
 
-## Verified Capabilities
+```powershell
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --stacktrace
+```
 
-- Roku ECP HTTP control (D-pad, OK, Home, Back, Play, volume, power, HDMI input switching).
-- Roku SSDP discovery with `query/device-info` validation and stale IP auto-rescan recovery.
-- Google TV Remote v2 isolated adapter (mDNS discovery, Keystore client certificate generation, PIN pairing, TLS socket framing).
-- Room database device state persistence with explicit migration invariants.
-- Quick actions and HDMI input mapping ("Watch Google TV" / "Watch Roku" workflows).
+Physical TCL Roku and Onn/Google TV discovery, stand-by wake, PIN pairing,
+AP handoff, and command execution require qualification on an eligible real-LAN
+route. See [QA checklist](QA_CHECKLIST.md).
 
-## Recent Evidence
-
-- `handoff-20260710-221406.md` records verified Roku ECP gate and Google TV v2 TLS framing.
-- `QA_CHECKLIST.md` specifies 7 visual/connection QA categories and release APK verification.
-
-## In Progress
-
-- Refinement of Google TV PIN re-pairing edge case handling after TV firmware updates.
-- Visual layout testing across small screen phones and large font scaling (1.3x).
-
-## Blockers
-
-- Release APK currently uses temporary debug signing credentials (production release signing material required for public release).
-
-## Risks and Unknowns
-
-- Google TV Remote v2 protocol is reverse-engineered; Google TV OS updates may break socket framing.
-- Physical panel HDMI active source state cannot be hard-verified from API responses alone (treated as hints).
-
-## Verification
-
-- `.\gradlew.bat -p .\RGRemote assembleDebug` verified command in `README.md`.
-
-## Next Actions
-
-1. Run physical device network connection regression test against TCL Roku TV.
-2. Verify Google TV TLS socket reconnection and PIN re-entry flow.
-3. Configure production release keystore signing.
-
-## Evidence Sources
-
-- [README.md](file:///C:/Workspace/Project_Android/RGRemote/README.md)
-- [QA_CHECKLIST.md](file:///C:/Workspace/Project_Android/RGRemote/QA_CHECKLIST.md)
-- [handoff-20260710-221406.md](file:///C:/Workspace/Project_Android/RGRemote/handoff-20260710-221406.md)
+Public distribution requires separate Roku ECP authorization and an approved
+release signer. See [release testing](docs/release-testing.md).

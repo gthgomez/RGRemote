@@ -7,7 +7,17 @@ import com.rgremote.app.domain.RegisteredDevice
 import com.rgremote.app.domain.RemoteCommand
 import com.rgremote.app.domain.RokuApp
 import com.rgremote.app.domain.RokuDeviceInfo
+import com.rgremote.app.network.matchesSavedMac
+import java.io.EOFException
 import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 
 class RokuConnectionCoordinator(
@@ -18,6 +28,7 @@ class RokuConnectionCoordinator(
         { _, _ -> },
     private val retryDelaysMillis: List<Long> = DEFAULT_RETRY_DELAYS,
     private val hasConflictingEndpoint: suspend (RegisteredDevice) -> Boolean = { false },
+    private val removalVersion: (String) -> Long = { 0 },
 ) {
     constructor(
         discoveryService: DiscoveryService,
@@ -31,70 +42,175 @@ class RokuConnectionCoordinator(
             registry.rekeyDevice(staleDeviceId, replacement)
         },
         hasConflictingEndpoint = registry::hasConflictingRokuAtEndpoint,
+        removalVersion = registry::removalVersion,
     )
+
+    private val networkGeneration = AtomicLong()
+    private val identities = ConcurrentHashMap<String, IdentityObservation>()
+
+    fun invalidateEndpointEvidence() {
+        networkGeneration.incrementAndGet()
+        identities.clear()
+    }
 
     suspend fun resolveDevice(device: RegisteredDevice): RegisteredDevice =
         lookup(device.id) ?: device
 
     suspend fun probeDeviceInfo(device: RegisteredDevice, saved: Boolean = true): Result<RokuDeviceInfo> {
-        if (!saved) return retryEcp(maxAttempts = DEFAULT_PROBE_ATTEMPTS) { rokuAdapter.queryDeviceInfo(device) }
-        val target = resolveDevice(device)
-        val probe = retryEcp(maxAttempts = DEFAULT_PROBE_ATTEMPTS) {
-            probeSavedDevice(target)
+        if (!saved) return retryEcp(DEFAULT_PROBE_ATTEMPTS) { rokuAdapter.queryDeviceInfo(device) }
+        return queryWithRecovery(device.id) { target ->
+            val observedAt = System.currentTimeMillis()
+            val info = observeIdentity(target)
+            promoteToSerialIdentity(target.copy(lastSeenMillis = observedAt), info)
+            info
         }
-        if (probe.isSuccess) {
-            promoteToSerialIdentity(target, probe.getOrThrow())
-            return probe
-        }
-        if (!probe.exceptionOrNull().isRecoverableByRescan()) return probe
-
-        val rescanned = rescanAndResolve(target) ?: return probe
-        val recovered = retryEcp(maxAttempts = RECOVERY_PROBE_ATTEMPTS) {
-            probeSavedDevice(rescanned)
-        }
-        if (recovered.isSuccess) {
-            promoteToSerialIdentity(rescanned, recovered.getOrThrow())
-        }
-        return recovered
     }
 
     suspend fun queryActiveApp(device: RegisteredDevice) =
-        retryEcp(maxAttempts = DEFAULT_PROBE_ATTEMPTS) {
-            val target = resolveDevice(device)
-            verifyContestedEndpoint(target)
+        retryEcp(DEFAULT_PROBE_ATTEMPTS) {
+            val target = requireSaved(device.id)
+            verifyEndpoint(target)
             rokuAdapter.queryActiveApp(target)
         }
 
-    suspend fun queryApps(device: RegisteredDevice): Result<List<RokuApp>> {
-        val target = resolveDevice(device)
-        val query = retryEcp(maxAttempts = DEFAULT_PROBE_ATTEMPTS) {
-            verifyContestedEndpoint(target)
+    suspend fun queryApps(device: RegisteredDevice): Result<List<RokuApp>> =
+        queryWithRecovery(device.id) { target ->
+            verifyEndpoint(target)
             rokuAdapter.queryApps(target)
         }
-        if (query.isSuccess) return query
-        if (!query.exceptionOrNull().isRecoverableByRescan()) return query
-
-        val rescanned = rescanAndResolve(target) ?: return query
-        return retryEcp(maxAttempts = RECOVERY_PROBE_ATTEMPTS) {
-            verifyContestedEndpoint(rescanned)
-            rokuAdapter.queryApps(rescanned)
-        }
-    }
 
     suspend fun sendWithRecovery(
         device: RegisteredDevice,
         command: RemoteCommand,
-    ): Result<Unit> {
-        val target = lookup(device.id) ?: return Result.failure(IOException("Roku is no longer saved"))
-        val result = retrySend(target, command, maxAttempts = sendAttemptsFor(command))
-        if (result.isSuccess) return result
-        if (!result.exceptionOrNull().isRecoverableByRescan()) return result
+        beforeWrite: suspend () -> Unit = {},
+    ): Result<Unit> =
+        capture {
+            val admittedVersion = removalVersion(device.id)
+            val guard: suspend () -> Unit = {
+                if (removalVersion(device.id) != admittedVersion) {
+                    throw RokuTargetChangedException("The target TV was removed. Send a new command if it was added again.")
+                }
+                beforeWrite()
+            }
+            guard()
+            val generation = networkGeneration.get()
+            if (command == RemoteCommand.PowerOn) {
+                val target = requireSaved(device.id)
+                try {
+                    rokuAdapter.wake(target) {
+                        guard()
+                        checkNetwork(generation)
+                        requireCurrent(device.id, target)
+                    }
+                } catch (error: SocketException) {
+                    // A TV in Fast TV Start may still accept a verified Home request.
+                }
+            }
+            val first = retryEcp(DEFAULT_SEND_ATTEMPTS) { sendOnce(device.id, command, generation, guard) }
+            val error = first.exceptionOrNull() ?: return@capture
+            if (error !is RokuIdentityMismatchException && !error.isTransportFailure()) throw error
 
-        // Connection recovery (rescan + registry refresh) is allowed for every command;
-        // only the command POST itself must stay single-shot for non-idempotent ones.
-        val rescanned = rescanAndResolve(target) ?: return result
-        if (!command.isRetrySafe()) return result
-        return retrySend(rescanned, command, maxAttempts = RECOVERY_SEND_ATTEMPTS)
+            guard()
+            scanWhileSaved(device.id, generation)
+            retryEcp(RECOVERY_SEND_ATTEMPTS) { sendOnce(device.id, command, generation, guard) }.getOrThrow()
+        }
+
+    private suspend fun sendOnce(
+        id: String, command: RemoteCommand, generation: Long, beforeWrite: suspend () -> Unit,
+    ) {
+        beforeWrite()
+        checkNetwork(generation)
+        val target = requireSaved(id)
+        verifyEndpoint(target)
+        try {
+            rokuAdapter.sendChecked(target, command) {
+                requireCurrent(id, target)
+                checkNetwork(generation)
+                beforeWrite()
+                currentCoroutineContext().ensureActive()
+            }.getOrThrow()
+        } catch (error: Exception) {
+            identities.remove(target.id)
+            throw error
+        }
+    }
+
+    private suspend fun <T> queryWithRecovery(
+        id: String,
+        query: suspend (RegisteredDevice) -> T,
+    ): Result<T> = capture {
+        val generation = networkGeneration.get()
+        val initial = retryEcp(DEFAULT_PROBE_ATTEMPTS) { query(requireSaved(id)) }
+        val error = initial.exceptionOrNull() ?: return@capture initial.getOrThrow()
+        if (error !is RokuIdentityMismatchException && !error.isTransportFailure()) throw error
+        scanWhileSaved(id, generation)
+        retryEcp(RECOVERY_PROBE_ATTEMPTS) { query(requireSaved(id)) }.getOrThrow()
+    }
+
+    private suspend fun scanWhileSaved(id: String, generation: Long) {
+        requireSaved(id)
+        checkNetwork(generation)
+        try {
+            rescan()
+        } catch (error: IOException) {
+            if (!error.isTransportFailure()) throw error
+        }
+        requireSaved(id)
+        checkNetwork(generation)
+    }
+
+    private suspend fun requireSaved(id: String): RegisteredDevice =
+        lookup(id) ?: throw RokuTargetChangedException("The target TV is no longer saved.")
+
+    private suspend fun requireCurrent(id: String, expected: RegisteredDevice) {
+        if (!requireSaved(id).sameEndpointAndIdentity(expected)) {
+            throw RokuTargetChangedException("The Roku address changed. Try the command again.")
+        }
+    }
+
+    private fun checkNetwork(generation: Long) {
+        if (generation != networkGeneration.get()) throw RokuTargetChangedException("The network changed. Try again.")
+    }
+
+    private suspend fun verifyEndpoint(target: RegisteredDevice) {
+        val cached = identities[target.id]
+        val contested = hasConflictingEndpoint(target)
+        if (!contested && cached != null && cached.device.sameEndpointAndIdentity(target) &&
+            cached.generation == networkGeneration.get() &&
+            System.nanoTime() - cached.verifiedAt < IDENTITY_MAX_AGE_NANOS
+        ) return
+        observeIdentity(target, contested)
+    }
+
+    private suspend fun observeIdentity(
+        device: RegisteredDevice,
+        knownContested: Boolean? = null,
+    ): RokuDeviceInfo {
+        val contested = knownContested ?: hasConflictingEndpoint(device)
+        val network = networkGeneration.get()
+        val info = try {
+            rokuAdapter.queryDeviceInfo(device)
+        } catch (error: Exception) {
+            identities.remove(device.id)
+            throw error
+        }
+        checkNetwork(network)
+        val serial = info.serialNumber?.trim()?.takeIf { it.isNotEmpty() }
+        val manual = device.uniqueId.startsWith("manual:")
+        val matches = if (manual) {
+            !contested && matchesSavedMac(device.wifiMac, device.ethernetMac, info.wifiMac, info.ethernetMac)
+        } else {
+            device.uniqueId.equals(serial, ignoreCase = true)
+        }
+        if (serial == null || !matches) {
+            identities.remove(device.id)
+            throw RokuIdentityMismatchException("Could not verify this address belongs to " + device.friendlyName + ". Rescan for your TV.")
+        }
+        requireCurrent(device.id, device)
+        if (!manual) {
+            identities[device.id] = IdentityObservation(device, network, System.nanoTime())
+        }
+        return info
     }
 
     /**
@@ -118,89 +234,43 @@ class RokuConnectionCoordinator(
         ))
     }
 
-    /** Commands whose delivery converges to the same device state when repeated. */
-    private fun RemoteCommand.isRetrySafe(): Boolean = when (this) {
-        is RemoteCommand.SetInput -> true
-        RemoteCommand.PowerOn, RemoteCommand.PowerOff -> true
-        else -> false
-    }
-
-    private fun sendAttemptsFor(command: RemoteCommand): Int =
-        if (command.isRetrySafe()) DEFAULT_SEND_ATTEMPTS else SINGLE_SEND_ATTEMPT
-
-    private suspend fun rescanAndResolve(device: RegisteredDevice): RegisteredDevice? {
-        runCatching { rescan() }
-        return lookup(device.id)
-    }
-
-    private suspend fun probeSavedDevice(device: RegisteredDevice): RokuDeviceInfo {
-        val info = rokuAdapter.queryDeviceInfo(device)
-        if (!device.uniqueId.startsWith("manual:") && hasConflictingEndpoint(device)) {
-            requireMatchingSerial(device, info)
-        }
-        return info
-    }
-
-    private suspend fun verifyContestedEndpoint(device: RegisteredDevice) {
-        if (hasConflictingEndpoint(device)) {
-            requireMatchingSerial(device, rokuAdapter.queryDeviceInfo(device))
-        }
-    }
-
-    private fun requireMatchingSerial(device: RegisteredDevice, info: RokuDeviceInfo) {
-        if (!device.uniqueId.equals(info.serialNumber?.trim(), ignoreCase = true)) {
-            throw IOException("This address belongs to another saved Roku or could not be verified. Rescan to find ${device.friendlyName}.")
-        }
-    }
-
-    private suspend fun retrySend(
-        device: RegisteredDevice,
-        command: RemoteCommand,
-        maxAttempts: Int = DEFAULT_SEND_ATTEMPTS,
-    ): Result<Unit> {
-        var last: Result<Unit> = Result.failure(IOException("Roku command not attempted"))
+    private suspend fun <T> retryEcp(maxAttempts: Int, block: suspend () -> T): Result<T> {
         repeat(maxAttempts) { attempt ->
-            last = try {
-                verifyContestedEndpoint(device)
-                rokuAdapter.send(device, command)
-            } catch (error: IOException) {
-                Result.failure(error)
-            }
-            if (last.isSuccess) return last
-            if (attempt < maxAttempts - 1) {
-                delay(retryDelaysMillis.getOrElse(attempt) { 500L })
-            }
+            val result = capture { block() }
+            val error = result.exceptionOrNull()
+            if (error == null || !error.isTransportFailure() || attempt == maxAttempts - 1) return result
+            delay(retryDelaysMillis.getOrElse(attempt) { 500L })
         }
-        return last
+        error("At least one ECP attempt is required")
     }
 
-    private suspend fun <T> retryEcp(
-        maxAttempts: Int,
-        block: suspend () -> T,
-    ): Result<T> {
-        var lastError: Throwable? = null
-        repeat(maxAttempts) { attempt ->
-            runCatching { block() }
-                .onSuccess { return Result.success(it) }
-                .onFailure { error ->
-                    lastError = error
-                    if (attempt < maxAttempts - 1) {
-                        delay(retryDelaysMillis.getOrElse(attempt) { 500L })
-                    }
-                }
+    private suspend fun <T> capture(block: suspend () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
         }
-        return Result.failure(lastError ?: IOException("Roku ECP request failed"))
-    }
 
-    private fun Throwable?.isRecoverableByRescan(): Boolean =
-        this != null && this !is RokuNetworkAccessException
+    private data class IdentityObservation(val device: RegisteredDevice, val generation: Long, val verifiedAt: Long)
 
     companion object {
+        private val IDENTITY_MAX_AGE_NANOS = TimeUnit.SECONDS.toNanos(10)
         private val DEFAULT_RETRY_DELAYS = listOf(200L, 500L)
         private const val DEFAULT_PROBE_ATTEMPTS = 3
         private const val DEFAULT_SEND_ATTEMPTS = 3
-        private const val SINGLE_SEND_ATTEMPT = 1
         private const val RECOVERY_PROBE_ATTEMPTS = 2
         private const val RECOVERY_SEND_ATTEMPTS = 2
     }
 }
+
+internal class RokuIdentityMismatchException(message: String) : IOException(message)
+internal class RokuTargetChangedException(message: String) : IOException(message)
+
+private fun Throwable.isTransportFailure(): Boolean =
+    this is SocketException || this is SocketTimeoutException || this is EOFException
+
+private fun RegisteredDevice.sameEndpointAndIdentity(other: RegisteredDevice): Boolean =
+    id == other.id && ipAddress == other.ipAddress && port == other.port &&
+        uniqueId.equals(other.uniqueId, ignoreCase = true)

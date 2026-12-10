@@ -2,6 +2,9 @@ package com.rgremote.app.ui.controller
 
 import android.util.Log
 import com.rgremote.app.data.registry.DeviceRegistry
+import com.rgremote.app.domain.CommandDeliveryUncertainException
+import com.rgremote.app.domain.TvAccessRejectedException
+import com.rgremote.app.domain.UnsupportedTvCommandException
 import com.rgremote.app.domain.DeviceType
 import com.rgremote.app.domain.DpadDirection
 import com.rgremote.app.domain.HdmiPort
@@ -9,7 +12,10 @@ import com.rgremote.app.domain.RegisteredDevice
 import com.rgremote.app.domain.RemoteAdapter
 import com.rgremote.app.domain.RemoteCommand
 import com.rgremote.app.roku.RokuConnectionCoordinator
-import com.rgremote.app.roku.RokuPowerMode
+import com.rgremote.app.roku.RokuHttpRejectionException
+import com.rgremote.app.roku.RokuNetworkAccessException
+import com.rgremote.app.roku.RokuTargetChangedException
+import java.util.concurrent.TimeUnit
 import com.rgremote.app.roku.displayMessage
 import com.rgremote.app.ui.ConnectionStatus
 import com.rgremote.app.ui.RokuControlAvailability
@@ -32,7 +38,7 @@ class DeviceCommandExecutor(
     private val onCommandSuccess: suspend (RegisteredDevice, RemoteCommand) -> Unit,
     private val feedback: CommandFeedbackController,
 ) {
-    private val commandQueue = Channel<suspend () -> Unit>(64)
+    private val commandQueue = Channel<suspend () -> Unit>(8)
     private val dpadGate = DpadSequenceGate()
 
     init {
@@ -49,17 +55,36 @@ class DeviceCommandExecutor(
         }
     }
 
-    fun enqueueCommand(action: suspend () -> Unit) {
-        val result = commandQueue.trySend(action)
-        if (result.isFailure) {
-            Log.w("DeviceCmdExecutor", "Command queue full (capacity 64); dropping command")
+    internal fun enqueueCommand(
+        maxAgeMillis: Long = 2_000,
+        showWhenExpired: Boolean = true,
+        action: suspend () -> Unit,
+    ) {
+        val queued = System.nanoTime()
+        val result = commandQueue.trySend {
+            if (System.nanoTime() - queued >= TimeUnit.MILLISECONDS.toNanos(maxAgeMillis)) {
+                if (showWhenExpired) feedback.show("The remote was busy and skipped a command. Try again.")
+            } else {
+                action()
+            }
+        }
+        if (result.isFailure && showWhenExpired) {
+            feedback.show("The remote is busy. Try again in a moment.")
         }
     }
 
     fun send(command: RemoteCommand) {
         val device = getState().selectedDevice ?: return feedback.show("No selected device")
+        val targetIsCurrent = targetGuard(device, requireSelection = true)
+        val expiresAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         enqueueCommand {
-            if (sendTo(device, command).isSuccess) {
+            if (sendTo(device, command, beforeWrite = {
+                    targetIsCurrent()
+                    if ((command is RemoteCommand.Dpad || command == RemoteCommand.Select) &&
+                        System.nanoTime() - expiresAt >= 0
+                    ) throw SkippedCommandException()
+                }).isSuccess
+            ) {
                 onCommandSuccess(device, command)
             }
         }
@@ -77,11 +102,36 @@ class DeviceCommandExecutor(
     /** Gated repeat dispatch for the halo ring; stale repeats are skipped. */
     fun sendDpad(direction: DpadDirection, generation: Long) {
         val device = getState().selectedDevice ?: return feedback.show("No selected device")
-        enqueueCommand {
+        val targetIsCurrent = targetGuard(device, requireSelection = true, reportSkip = false)
+        val expiresAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(350)
+        enqueueCommand(maxAgeMillis = 350, showWhenExpired = false) {
             if (!dpadGate.isValid(generation)) return@enqueueCommand
             val command = RemoteCommand.Dpad(direction)
-            if (sendTo(device, command).isSuccess) {
+            if (sendTo(device, command, beforeWrite = {
+                    targetIsCurrent()
+                    if (!dpadGate.isValid(generation) || System.nanoTime() - expiresAt >= 0) {
+                        throw SkippedCommandException(showFeedback = false)
+                    }
+                }).isSuccess
+            ) {
                 onCommandSuccess(device, command)
+            }
+        }
+    }
+
+    internal fun targetGuard(
+        device: RegisteredDevice,
+        requireSelection: Boolean = false,
+        reportSkip: Boolean = true,
+    ): () -> Unit {
+        val version = registry.removalVersion(device.id)
+        return {
+            if (registry.removalVersion(device.id) != version) throw SkippedCommandException(reportSkip)
+            if (requireSelection) {
+                val selected = getState().selectedDeviceId
+                if (selected == null || registry.resolveDeviceId(selected) != registry.resolveDeviceId(device.id)) {
+                    throw SkippedCommandException(reportSkip)
+                }
             }
         }
     }
@@ -93,9 +143,10 @@ class DeviceCommandExecutor(
     fun sendSequence(commands: List<RemoteCommand>) {
         if (commands.isEmpty()) return
         val device = getState().selectedDevice ?: return feedback.show("No selected device")
+        val targetIsCurrent = targetGuard(device, requireSelection = true)
         enqueueCommand {
             for (command in commands) {
-                if (sendTo(device, command).isFailure) break
+                if (sendTo(device, command, beforeWrite = targetIsCurrent).isFailure) break
                 onCommandSuccess(device, command)
             }
         }
@@ -106,8 +157,9 @@ class DeviceCommandExecutor(
         val selected = state.selectedDevice ?: return feedback.show("No selected device")
         val roku = selected.takeIf { it.type == DeviceType.ROKU_TV }
             ?: state.rokuDevice ?: return feedback.show("Add a Roku TV first")
+        val targetIsCurrent = targetGuard(roku)
         enqueueCommand {
-            if (sendTo(roku, RemoteCommand.SetInput(port)).isSuccess) {
+            if (sendTo(roku, RemoteCommand.SetInput(port), beforeWrite = targetIsCurrent).isSuccess) {
                 delay(500)
                 onCommandSuccess(roku, RemoteCommand.SetInput(port))
             }
@@ -118,6 +170,7 @@ class DeviceCommandExecutor(
         requestedDevice: RegisteredDevice,
         command: RemoteCommand,
         showFeedback: Boolean = true,
+        beforeWrite: suspend () -> Unit = {},
     ): Result<Unit> {
         val device = registry.getDevice(requestedDevice.id) ?: run {
             if (showFeedback) feedback.show("${requestedDevice.friendlyName} is no longer saved")
@@ -125,15 +178,14 @@ class DeviceCommandExecutor(
         }
         val controls = getState().rokuControlsByDeviceId[device.id] ?: RokuControlAvailability()
         if (device.type == DeviceType.ROKU_TV && !controls.supports(command)) {
-            statusWriter.writeForDevice(device.id, withStatus(ConnectionStatus.WAKE_UNAVAILABLE))
             if (showFeedback) {
                 feedback.show("${command.label()} is not supported by ${device.friendlyName}")
             }
             return Result.failure(UnsupportedOperationException("Roku device does not support ${command.label()}"))
         }
         val result = when (device.type) {
-            DeviceType.ROKU_TV -> rokuConnection.sendWithRecovery(device, command)
-            DeviceType.GOOGLE_TV -> googleTvAdapter.send(device, command)
+            DeviceType.ROKU_TV -> rokuConnection.sendWithRecovery(device, command, beforeWrite)
+            DeviceType.GOOGLE_TV -> googleTvAdapter.sendChecked(device, command, beforeWrite)
         }
         (result.exceptionOrNull() as? CancellationException)?.let { throw it }
         return result
@@ -145,33 +197,25 @@ class DeviceCommandExecutor(
                 }
             }
             .onFailure { error ->
-                registry.markCommandFailure(device)
-                if (command == RemoteCommand.PowerOn) {
-                    statusWriter.writeForDevice(device.id) { state ->
-                        state.copy(
-                            connectionStatus = ConnectionStatus.WAKE_UNAVAILABLE,
-                            diagnosticMessage = "Wake failed — this TV can't be woken over the network.",
-                        )
-                    }
-                    if (showFeedback) {
-                        val powerMode = getState().rokuPowerModeByDeviceId[device.id]
-                        val macMissing = device.wifiMac == null && device.ethernetMac == null
-                        val base = RokuPowerMode.wakeHint(powerMode)
-                            ?: "${device.friendlyName}: ${error.displayMessage()}"
-                        feedback.show(
-                            if (macMissing) {
-                                "$base — no saved MAC, wake can't send magic packets. Rescan the TV to capture one."
-                            } else {
-                                base
-                            }
-                        )
-                    }
-                } else {
-                    statusWriter.writeForDevice(device.id, withStatus(ConnectionStatus.CONNECTION_FAILED))
-                    if (showFeedback) {
-                        feedback.show("${device.friendlyName}: ${error.displayMessage()}")
-                    }
+                if (error is SkippedCommandException) {
+                    if (showFeedback && error.showFeedback) feedback.show("The command was skipped because the TV changed or the remote was busy. Try again.")
+                    return@onFailure
                 }
+                val message = error.displayMessage()
+                val affectsReachability = when (error) {
+                    is CommandDeliveryUncertainException, is RokuNetworkAccessException, is RokuHttpRejectionException,
+                    is TvAccessRejectedException, is UnsupportedTvCommandException,
+                    is RokuTargetChangedException -> false
+                    else -> true
+                }
+                if (affectsReachability) registry.markCommandFailure(device)
+                statusWriter.writeForDevice(device.id) { state ->
+                    state.copy(
+                        connectionStatus = if (affectsReachability) ConnectionStatus.CONNECTION_FAILED else state.connectionStatus,
+                        diagnosticMessage = message,
+                    )
+                }
+                if (showFeedback) feedback.show(device.friendlyName + ": " + message)
             }
     }
 
@@ -198,7 +242,7 @@ class DeviceCommandExecutor(
             RemoteCommand.KeyboardEnter -> "enter"
             RemoteCommand.KeyboardBackspace -> "backspace"
             is RemoteCommand.Volume -> command.name.lowercase()
-            RemoteCommand.PowerOn -> "wake/home"
+            RemoteCommand.PowerOn -> "wake"
             RemoteCommand.PowerOff -> "power off"
             RemoteCommand.PowerToggle -> "power"
             is RemoteCommand.LaunchApp -> "launch"
@@ -206,3 +250,5 @@ class DeviceCommandExecutor(
         }
 
 }
+
+private class SkippedCommandException(val showFeedback: Boolean = true) : IllegalStateException()

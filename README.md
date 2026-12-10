@@ -61,13 +61,19 @@ From the repository root (Windows: `gradlew.bat`):
 
 - Android 8.0+ (minSdk 26) phone.
 - Phone and TV on the same subnet with multicast allowed.
-- Roku TV: **Settings > System > Advanced system settings > Control by mobile
-  apps > Network access** set to Enabled or Permissive.
+- On supported Roku configurations, the TV can reject key commands via
+  **Settings > System > Advanced system settings > Control by mobile apps**.
+  Some models show a **Network access** submenu. [Roku ECP settings](https://developer.roku.com/dev/docs/external-control-api#troubleshooting-blocked-key-commands)
+- TCL Roku TV owners can enable **Settings > System > Power > Fast TV Start**
+  to keep the TV connected in standby. Actual wake behavior varies with model,
+  firmware and standby mode. [TCL Fast TV Start](https://support.tcl.com/en_US/rokutv-setup-configuration/us-how-to-enable-fast-tv-start-rokutv)
+- Complete initial setup on TCL Google TV, connect it to the same LAN, and
+  keep the TV awake while pairing. [TCL Google TV setup](https://support.tcl.com/set-up-your-tcl-google-tv-device-remote)
 
 ## Getting the app
 
-A Google Play release is planned. Until then, build from source (below) with
-Android Studio or the command line.
+Build a debug APK for development and qualification. See
+[release testing and distribution requirements](docs/release-testing.md).
 
 ## Building from source
 
@@ -82,12 +88,26 @@ The debug APK lands in `app/build/outputs/apk/debug/`.
 
 ## First-run checklist
 
-1. Set the Roku network-access setting above.
+1. Check the Roku network-access setting above if the TV rejects control.
 2. Scan with the app's scan button to discover the Roku via SSDP.
-3. Keep Google TV discovery running and pair with the 6-character PIN shown
+3. For Google TV, start discovery and pair with the 6-character PIN shown
    on the TV.
 4. Map the Google TV box to its Roku HDMI port before using
    **Watch Google TV**.
+
+## Recovery and command feedback
+
+- A Roku scan verifies a TV's serial before saving its address. If a saved TV
+  moves, reconnect can rescan before sending. Wake remains available while a
+  Roku is offline. When valid MAC addresses are saved, the app sends wake
+  packets before trying a single Home keypress against the verified Roku.
+- Paired Google TV controls remain available for reconnection. A command whose
+  write may have started is never automatically replayed. If delivery is
+  uncertain, check the TV before trying again. Text entry stops at the first
+  failure or uncertain delivery.
+- Sent means Roku accepted the HTTP request or the Google TV frame was
+  written without a reported error. Physical execution requires an independent
+  observation.
 
 ## How it works
 
@@ -112,8 +132,8 @@ The debug APK lands in `app/build/outputs/apk/debug/`.
   panel — the app infers and labels, it does not assert.
 - Text entry to Google TV devices has no shift support, so letters arrive
   lowercase and some shifted punctuation is skipped.
-- The release APK in this repo's own testing is signed with debug
-  credentials; see `docs/release-testing.md` before distributing builds.
+- Release signing requires a separately provisioned keystore. Public
+  distribution requires resolving Roku ECP authorization.
 
 ## Privacy
 
@@ -136,8 +156,7 @@ high-risk zones, verification gate) that changes are expected to respect.
   breakdown.
 - `docs/ui-target.md` — Roku-side visual target and Google TV separation
   rules.
-- `docs/release-testing.md` — debug-signed release testing workflow and
-  production signing warning.
+- `docs/release-testing.md` — debug qualification, release signing, and distribution blockers.
 - `QA_CHECKLIST.md` — build, visual, pairing, install, and regression
   checklist.
 

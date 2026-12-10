@@ -24,15 +24,30 @@ object ProtoWire {
             write(message)
         }.toByteArray()
 
-    fun readFrame(input: InputStream): ByteArray {
-        val size = readVarint(input).toInt()
-        if (size < 0 || size > MAX_FRAME_SIZE_BYTES) {
-            throw IOException("ProtoWire frame size limit exceeded: $size bytes")
+    fun readFrame(input: InputStream): ByteArray =
+        readFrame(input) { failure -> MalformedProtoWireException("Incomplete protobuf frame").apply { initCause(failure) } }
+
+    internal fun readFrame(input: InputStream, partialFrame: (IOException) -> IOException): ByteArray {
+        val first = input.read()
+        if (first < 0) throw EOFException("Connection closed before reading protobuf frame")
+        try {
+            return readFrameBody(input, first)
+        } catch (error: MalformedProtoWireException) {
+            throw error
+        } catch (error: IOException) {
+            throw partialFrame(error)
         }
-        val bytes = ByteArray(size)
+    }
+
+    private fun readFrameBody(input: InputStream, first: Int): ByteArray {
+        val size = readVarint(input, first)
+        if (size !in 1L..MAX_FRAME_SIZE_BYTES.toLong()) {
+            throw MalformedProtoWireException("Invalid protobuf frame size: $size bytes")
+        }
+        val bytes = ByteArray(size.toInt())
         var offset = 0
-        while (offset < size) {
-            val read = input.read(bytes, offset, size - offset)
+        while (offset < bytes.size) {
+            val read = input.read(bytes, offset, bytes.size - offset)
             if (read < 0) throw EOFException("Connection closed while reading protobuf frame")
             offset += read
         }
@@ -45,7 +60,11 @@ object ProtoWire {
         while (index < bytes.size) {
             val key = readVarint(bytes, index)
             index = key.nextIndex
-            val fieldNumber = (key.value ushr 3).toInt()
+            val field = key.value ushr 3
+            if (field !in 1L..0x1fff_ffffL) {
+                throw MalformedProtoWireException("Invalid protobuf field number: $field")
+            }
+            val fieldNumber = field.toInt()
             val wireType = (key.value and 0x07).toInt()
             when (wireType) {
                 0 -> {
@@ -62,7 +81,7 @@ object ProtoWire {
                     }
                     val end = index + lengthValue.toInt()
                     if (end > bytes.size || end < index) {
-                        throw EOFException("Length-delimited field overran frame")
+                        throw MalformedProtoWireException("Length-delimited field overran frame")
                     }
                     fields += Field(fieldNumber, wireType, bytes = bytes.copyOfRange(index, end))
                     index = end
@@ -116,12 +135,13 @@ object ProtoWire {
         }
     }
 
-    private fun readVarint(input: InputStream): Long {
+    private fun readVarint(input: InputStream, first: Int): Long {
         var shift = 0
         var result = 0L
         while (shift < 64) {
-            val byte = input.read()
+            val byte = if (shift == 0) first else input.read()
             if (byte < 0) throw EOFException("Connection closed while reading varint")
+            if (shift == 63 && byte > 1) throw MalformedProtoWireException("Protobuf varint overflow")
             result = result or ((byte.toLong() and 0x7F) shl shift)
             if ((byte and 0x80) == 0) return result
             shift += 7
@@ -135,6 +155,7 @@ object ProtoWire {
         var index = startIndex
         while (shift < 64 && index < bytes.size) {
             val byte = bytes[index].toInt() and 0xFF
+            if (shift == 63 && byte > 1) throw MalformedProtoWireException("Protobuf varint overflow")
             result = result or ((byte.toLong() and 0x7F) shl shift)
             index += 1
             if ((byte and 0x80) == 0) return VarintRead(result, index)

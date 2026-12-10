@@ -1,70 +1,45 @@
-# RGRemote Release Testing
+# RGRemote Build Qualification and Release Testing
 
-Last updated: 2026-05-15.
+## Debug qualification
 
-RGRemote currently allows release APK builds to be signed with the Android debug keystore for local release testing. This is temporary and must not be used for production distribution.
-
-## Current State
-
-`app/build.gradle.kts` sets the `release` build type to use `signingConfigs.getByName("debug")`.
-
-This makes `assembleRelease` produce an installable release-variant APK without a production keystore. It is useful for local smoke testing only.
-
-## Build Commands
-
-Run from the repository root:
+Run from the repository root.
 
 ```powershell
-.\gradlew.bat assembleDebug
-.\gradlew.bat assembleRelease
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --stacktrace
 ```
 
-Release APK output:
+The debug APK is `app/build/outputs/apk/debug/app-debug.apk` with application ID
+`com.rgremote.app.debug`. Use the approved Android Lab route for managed
+installation and smoke checks. Use an eligible real-LAN route and compatible
+TVs for the discovery, pairing, wake, and execution cases in the
+[QA checklist](../QA_CHECKLIST.md).
 
-```text
-app\build\outputs\apk\release\app-release.apk
-```
+## Release artifact
 
-## Signature Verification
+`assembleRelease` builds the minified release variant. `app/build.gradle.kts`
+uses the release signing configuration only when the local
+`keystore.properties` exists. The release task refuses to build without that configuration.
+Checks for an authorized release must verify the actual artifact with
+`apksigner verify --print-certs`, compare it with the intended signer,
+and exercise the installed release variant. Keep signing material outside
+source control and follow the approved release workflow.
 
-Example with Android SDK build-tools 36.0.0:
+## Public distribution
 
-```powershell
-$env:ANDROID_HOME\build-tools\36.0.0\apksigner.bat verify --print-certs .\app\build\outputs\apk\release\app-release.apk
-```
+Roku's developer ECP documentation covers local discovery and command shapes.
+It also states that ECP commands may not be sent from third-party platforms,
+explicitly including mobile applications. Roku's consumer support article
+describes third-party apps as technically possible while discouraging their use.
+These sources do not establish distribution authorization for RGRemote.
+Resolve that restriction with Roku before distributing ECP functionality.
+[Roku ECP documentation](https://developer.roku.com/dev/docs/external-control-api)
+[Roku support](https://support.roku.com/article/article/install-the-mobile-app)
 
-Expected for the temporary test build:
+Android documents runtime LAN access enforcement for apps targeting API 37 and
+higher. RGRemote currently targets API 36. Recheck discovery and LAN access
+requirements at the next target-SDK upgrade.
+[Android local network permission](https://developer.android.com/privacy-and-security/local-network-permission)
 
-```text
-Verified using v1 scheme (JAR signing): true
-Verified using v2 scheme (APK Signature Scheme v2): true
-Signer #1 certificate DN: C=US, O=Android, CN=Android Debug
-```
-
-If the signer is not Android Debug, verify whether production signing has intentionally replaced the temporary config.
-
-## Install Command
-
-```powershell
-adb install -r .\app\build\outputs\apk\release\app-release.apk
-```
-
-If install fails because a debug build is already installed with a different variant/signature, uninstall the local app only after confirming there is no data you need to preserve:
-
-```powershell
-adb uninstall com.rgremote.app
-adb install .\app\build\outputs\apk\release\app-release.apk
-```
-
-## Production Signing Warning
-
-Before any production, Play, public, or shared release:
-
-1. Remove `signingConfig = signingConfigs.getByName("debug")` from the `release` build type.
-2. Add a real release signing config using secure local or CI-provided credentials.
-3. Keep keystore files, passwords, and `local.properties` out of git and docs.
-4. Re-run `assembleRelease`.
-5. Re-run `apksigner verify --print-certs` and confirm the signer is the intended production certificate.
-6. Install on a clean device and run the release section of `QA_CHECKLIST.md`.
-
-Do not ship an APK signed with `C=US, O=Android, CN=Android Debug`.
+Remote v2 behavior is based on observed implementations such as
+[androidtvremote2](https://github.com/tronikos/androidtvremote2).
+Acceptance of a frame by the local TLS stack is not an execution acknowledgment.

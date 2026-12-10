@@ -43,8 +43,8 @@ See `docs/ui-target.md` for the active visual target.
 ## Build And Release State
 
 - Build from the repository root with `.\gradlew.bat assembleDebug`.
-- Release testing currently uses Android debug signing credentials in `app/build.gradle.kts`.
-- Debug-signed release APKs are for local testing only. Remove debug signing and use a real release keystore before production or distribution.
+- The debug variant is signed for local qualification. The release build requires separately provisioned local release signing configuration.
+- Public distribution requires resolving the Roku ECP restriction in [release testing](docs/release-testing.md).
 - `local.properties` is local machine state and must not be committed or copied into docs.
 
 ## Non-Negotiable Invariants

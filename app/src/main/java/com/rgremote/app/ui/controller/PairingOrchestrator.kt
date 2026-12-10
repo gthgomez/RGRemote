@@ -6,6 +6,7 @@ import com.rgremote.app.ui.ConnectionStatus
 import com.rgremote.app.ui.RGRemoteUiState
 import com.rgremote.app.ui.withStatus
 import java.net.SocketTimeoutException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -52,6 +53,9 @@ class PairingOrchestrator(
                             )
                         }
                     }
+            } catch (error: CancellationException) {
+                updateState { it.copy(pairingSessionDeviceId = null, pairingMessage = null) }
+                throw error
             } catch (e: Exception) {
                 updateState { state ->
                     state.copy(
@@ -98,6 +102,9 @@ class PairingOrchestrator(
                             )
                         }
                     }
+            } catch (error: CancellationException) {
+                updateState { it.copy(pairingSessionDeviceId = null, pairingMessage = null) }
+                throw error
             } finally {
                 updateState { it.copy(isPairing = false) }
             }
@@ -118,7 +125,6 @@ class PairingOrchestrator(
             "The pairing window expired. Tap Start Pairing and enter the code promptly."
         private val PAIRING_WINDOW_EXPIRED_SHAPES = listOf(
             "start pairing before entering",
-            "pairing status was",
             "timed out",
             "timeout",
             "connection reset",

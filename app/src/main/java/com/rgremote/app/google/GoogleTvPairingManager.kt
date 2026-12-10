@@ -1,6 +1,5 @@
 package com.rgremote.app.google
 
-import android.util.Log
 import com.rgremote.app.data.db.PairingCredentialEntity
 import com.rgremote.app.data.registry.DeviceRegistry
 import com.rgremote.app.domain.RegisteredDevice
@@ -9,7 +8,11 @@ import com.rgremote.app.google.ProtoWire.messageField
 import com.rgremote.app.google.ProtoWire.stringField
 import com.rgremote.app.google.ProtoWire.varintField
 import com.rgremote.app.google.ProtoWire.writeFrame
+import com.rgremote.app.network.socketOperation
 import java.math.BigInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
@@ -18,10 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class GoogleTvPairingManager(
@@ -31,111 +33,154 @@ class GoogleTvPairingManager(
     // Watchdog scope: only runs session-expiry timers, so a failure in one must not
     // cancel the others (SupervisorJob) and timers need no Android main dispatcher.
     private val watchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val sessions = mutableMapOf<String, PairingSession>()
-    private val sessionsMutex = Mutex()
+    private val sessions = mutableMapOf<String, PairingAttempt>()
+    private val sessionsLock = Any()
+    private var stopped = false
 
-    suspend fun startPairing(device: RegisteredDevice): Result<Unit> =
-        runCatching {
+    suspend fun startPairing(device: RegisteredDevice): Result<Unit> = pairingResult {
+        var attempt: PairingAttempt? = null
+        try {
             withContext(Dispatchers.IO) {
+                requireSameEndpoint(device)
                 val savedAlias = registry.getCredential(device.id)?.keyAlias
                 val credential = keyStore.ensureClientCredential(device.id, savedAlias)
-                val socket = keyStore.pairingSslContext(credential.alias)
-                    .socketFactory
-                    .createSocket() as SSLSocket
-                val session = try {
-                    socket.connect(
-                        java.net.InetSocketAddress(device.ipAddress, PAIRING_PORT),
-                        PAIRING_CONNECT_TIMEOUT_MILLIS
-                    )
-                    socket.soTimeout = 15_000
-                    Log.d(TAG, "Starting TLS pairing handshake with ${device.ipAddress}:$PAIRING_PORT")
+                val socket = keyStore.pairingSslContext(credential.alias).socketFactory.createSocket() as SSLSocket
+                val owner = PairingAttempt(device, socket)
+                attempt = owner
+                synchronized(sessionsLock) {
+                    check(!stopped) { "Google TV pairing has stopped" }
+                    sessions.put(device.id, owner)?.also { it.cancelled = true }
+                }?.close()
+
+                requireSameEndpoint(device)
+                val certificate = socketOperation(15_000, socket::close) {
+                    socket.connect(java.net.InetSocketAddress(device.ipAddress, PAIRING_PORT), PAIRING_CONNECT_TIMEOUT_MILLIS)
+                    socket.soTimeout = 8_000
                     socket.startHandshake()
-                    PairingSession(socket, credential, socket.session.peerCertificates.first() as X509Certificate)
-                } catch (error: Throwable) {
-                    runCatching { socket.close() }
-                    throw error
+                    val peer = socket.session.peerCertificates.first() as X509Certificate
+                    socket.outputStream.writeFrame(outer(pairingRequest()))
+                    expectOk(socket.inputStream, expectedField = FIELD_PAIRING_REQUEST_ACK)
+                    socket.outputStream.writeFrame(outer(options()))
+                    check(readOk(socket.inputStream).hasField(FIELD_OPTIONS)) {
+                        "Google TV did not return pairing options"
+                    }
+                    socket.outputStream.writeFrame(outer(configuration()))
+                    expectOk(socket.inputStream, expectedField = FIELD_CONFIGURATION_ACK)
+                    peer
                 }
-                val replacedSession = addSession(device.id, session)
-                replacedSession?.close()
-                // Expiry watchdog: if the user abandons pairing (never finishes the PIN),
-                // reap the session and free the socket and the TV's pairing slot.
-                session.watchdogJob = watchdogScope.launch {
-                    delay(SESSION_EXPIRY_MILLIS)
-                    removeSessionIfCurrent(device.id, session)?.let { expired ->
-                        Log.d(TAG, "Reaping abandoned pairing session")
-                        expired.close()
+                requireSameEndpoint(device)
+                currentCoroutineContext().ensureActive()
+                synchronized(sessionsLock) {
+                    checkCurrent(owner)
+                    owner.identity = PairingIdentity(credential, certificate)
+                    owner.watchdogJob = watchdogScope.launch {
+                        delay(SESSION_EXPIRY_MILLIS)
+                        expireIfAwaitingPin(owner)
                     }
-                }
-                try {
-                    Log.d(TAG, "Sending pairing request")
-                    session.output.writeFrame(outer(pairingRequest()))
-                    expectOk(session.input, expectedField = FIELD_PAIRING_REQUEST_ACK)
-                    Log.d(TAG, "Sending pairing options")
-                    session.output.writeFrame(outer(options()))
-                    val optionFields = readOk(session.input)
-                    check(optionFields.hasField(FIELD_OPTIONS)) {
-                        "Android TV pairing did not return encoding options"
-                    }
-                    Log.d(TAG, "Sending pairing configuration")
-                    session.output.writeFrame(outer(configuration()))
-                    expectOk(session.input, expectedField = FIELD_CONFIGURATION_ACK)
-                    Log.d(TAG, "Pairing PIN should now be visible on TV")
-                    Unit
-                } catch (error: Throwable) {
-                    val currentSession = removeSessionIfCurrent(device.id, session)
-                    if (currentSession != null) {
-                        session.close()
-                    }
-                    throw error
                 }
             }
+        } catch (error: Exception) {
+            val owner = attempt
+            val replaced = owner != null && synchronized(sessionsLock) { stopped || owner.cancelled }
+            if (owner != null) closeAttempt(owner)
+            if (replaced) throw CancellationException("Google TV pairing was cancelled")
+            throw error
         }
-
-    suspend fun cancelPairing(deviceId: String) {
-        removeSession(deviceId)?.close()
     }
 
-    suspend fun finishPairing(device: RegisteredDevice, pin: String): Result<Unit> =
-        runCatching {
-            withContext(Dispatchers.IO) {
-                val session = removeSession(device.id)
-                    ?: error("Start pairing before entering the TV PIN")
-                session.use {
-                    val secret = pairingSecret(
-                        normalizedPin = pin.normalizedPin(),
-                        clientCertificate = it.credential.certificate,
-                        serverCertificate = it.serverCertificate
-                    )
-                    Log.d(TAG, "Sending pairing secret")
-                    it.output.writeFrame(outer(secretMessage(secret)))
-                    expectOk(it.input, expectedField = FIELD_SECRET_ACK)
-                    val saved = registry.saveCredential(
-                        PairingCredentialEntity(
-                            deviceId = device.id,
-                            keyAlias = it.credential.alias,
-                            certificatePem = it.credential.certificatePem,
-                            serverCertificateSha256 = keyStore.certificateSha256(it.serverCertificate),
-                            protocolVersion = "androidtvremote2",
-                            pairedAtMillis = System.currentTimeMillis()
-                        )
-                    )
-                    check(saved) { "Google TV was removed before pairing completed" }
+    suspend fun cancelPairing(deviceId: String) {
+        synchronized(sessionsLock) { sessions.remove(deviceId)?.also { it.cancelled = true } }?.close()
+    }
+
+    suspend fun finishPairing(device: RegisteredDevice, pin: String): Result<Unit> = pairingResult {
+        withContext(Dispatchers.IO) {
+            val (owner, identity) = synchronized(sessionsLock) {
+                val current = sessions[device.id] ?: error("Start pairing before entering the TV PIN")
+                val ready = current.identity ?: error("Start pairing before entering the TV PIN")
+                current.identity = null
+                current.watchdogJob?.cancel()
+                current to ready
+            }
+            try {
+                requireSameEndpoint(owner.device)
+                val secret = pairingSecret(pin.normalizedPin(), identity.credential.certificate, identity.certificate)
+                val socket = owner.socket
+                socketOperation(10_000, socket::close) {
+                    checkCurrent(owner)
+                    socket.outputStream.writeFrame(outer(secretMessage(secret)))
+                    expectOk(socket.inputStream, expectedField = FIELD_SECRET_ACK)
                 }
+                currentCoroutineContext().ensureActive()
+                checkCurrent(owner)
+                val saved = registry.saveCredential(
+                    PairingCredentialEntity(
+                        deviceId = device.id,
+                        keyAlias = identity.credential.alias,
+                        certificatePem = identity.credential.certificatePem,
+                        serverCertificateSha256 = keyStore.certificateSha256(identity.certificate),
+                        protocolVersion = "androidtvremote2",
+                        pairedAtMillis = System.currentTimeMillis(),
+                    ),
+                    owner.device,
+                )
+                check(saved) { "Google TV was removed or changed address before pairing completed" }
+            } catch (error: Exception) {
+                checkCurrent(owner)
+                throw error
+            } finally {
+                closeAttempt(owner)
             }
         }
+    }
 
-    private suspend fun addSession(deviceId: String, session: PairingSession): PairingSession? =
-        sessionsMutex.withLock { sessions.put(deviceId, session) }
-
-    private suspend fun removeSession(deviceId: String): PairingSession? =
-        sessionsMutex.withLock {
-            sessions.remove(deviceId)
+    fun shutdown() {
+        val abandoned = synchronized(sessionsLock) {
+            stopped = true
+            sessions.values.toList().also { sessions.clear() }
         }
+        watchdogScope.cancel()
+        abandoned.forEach { it.close() }
+    }
 
-    private suspend fun removeSessionIfCurrent(deviceId: String, session: PairingSession): PairingSession? =
-        sessionsMutex.withLock {
-            val current = sessions[deviceId]
-            if (current === session) sessions.remove(deviceId) else null
+    private suspend fun requireSameEndpoint(expected: RegisteredDevice) {
+        val current = registry.getDevice(expected.id)
+        check(current?.ipAddress == expected.ipAddress && current.port == expected.port) {
+            "Google TV address changed or the TV was removed. Find the TV and pair again."
+        }
+    }
+
+    private fun checkCurrent(owner: PairingAttempt) {
+        synchronized(sessionsLock) {
+            if (stopped || sessions[owner.device.id] !== owner) throw CancellationException("Google TV pairing was cancelled")
+        }
+    }
+
+    private fun expireIfAwaitingPin(owner: PairingAttempt) {
+        val expired = synchronized(sessionsLock) {
+            if (sessions[owner.device.id] === owner && owner.identity != null) {
+                sessions.remove(owner.device.id)
+            } else {
+                null
+            }
+        }
+        expired?.close()
+    }
+
+    private fun closeAttempt(owner: PairingAttempt) {
+        synchronized(sessionsLock) {
+            if (sessions[owner.device.id] === owner) sessions.remove(owner.device.id)
+        }
+        owner.close()
+    }
+
+    private suspend fun pairingResult(block: suspend () -> Unit): Result<Unit> =
+        try {
+            block()
+            Result.success(Unit)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
         }
 
     private fun outer(payload: ByteArray): ByteArray =
@@ -236,25 +281,23 @@ class GoogleTvPairingManager(
         return value
     }
 
-    private class PairingSession(
-        val socket: SSLSocket,
+    private data class PairingIdentity(
         val credential: GoogleTvKeyStore.ClientCredential,
-        val serverCertificate: X509Certificate
-    ) : AutoCloseable {
-        val input = socket.inputStream
-        val output = socket.outputStream
+        val certificate: X509Certificate,
+    )
 
-        /** Expiry timer for this session; cancelled whenever the session is closed. */
+    private class PairingAttempt(val device: RegisteredDevice, val socket: SSLSocket) {
+        var identity: PairingIdentity? = null
         var watchdogJob: Job? = null
+        var cancelled = false
 
-        override fun close() {
+        fun close() {
             watchdogJob?.cancel()
             runCatching { socket.close() }
         }
     }
 
     companion object {
-        private const val TAG = "RGRemoteGooglePair"
         private const val PAIRING_PORT = 6467
         private const val PAIRING_CONNECT_TIMEOUT_MILLIS = 3_000
         private const val SESSION_EXPIRY_MILLIS = 60_000L

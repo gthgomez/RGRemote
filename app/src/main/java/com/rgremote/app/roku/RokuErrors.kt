@@ -1,5 +1,9 @@
 package com.rgremote.app.roku
 
+import com.rgremote.app.domain.CommandDeliveryUncertainException
+import com.rgremote.app.domain.IncompatibleTvResponseException
+import com.rgremote.app.domain.TvAccessRejectedException
+import com.rgremote.app.domain.UnsupportedTvCommandException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -21,6 +25,9 @@ internal fun Throwable.displayMessage(): String {
         is RokuNetworkAccessException ->
             "The TV is blocking remote commands. On the TV, set Settings > System > " +
                 "Advanced system settings > Control by mobile apps > Network access to Enabled."
+        is CommandDeliveryUncertainException, is TvAccessRejectedException, is UnsupportedTvCommandException,
+        is RokuIdentityMismatchException, is RokuTargetChangedException, is IncompatibleTvResponseException -> message ?: UNEXPECTED_TV_ERROR_MESSAGE
+        is RokuHttpRejectionException -> "The Roku rejected the request (HTTP $code)."
         is ConnectException -> unreachableTvMessage()
         is SocketTimeoutException ->
             if ("connect" in description) unreachableTvMessage() else TV_NOT_RESPONDING_MESSAGE

@@ -1,8 +1,9 @@
 package com.rgremote.app.google
 
+import com.rgremote.app.domain.CommandDeliveryUncertainException
 import com.rgremote.app.domain.RemoteCommand
+import com.rgremote.app.domain.UnsupportedTvCommandException
 import com.rgremote.app.google.ProtoWire.writeFrame
-import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -17,7 +18,6 @@ internal interface GoogleTvRemoteTransport {
 
 internal class SslGoogleTvRemoteTransport(
     private val socket: javax.net.ssl.SSLSocket,
-    private val readTimeoutMillis: Int,
     private val drainTimeoutMillis: Int,
 ) : GoogleTvRemoteTransport {
     override val input: InputStream
@@ -33,7 +33,7 @@ internal class SslGoogleTvRemoteTransport(
         try {
             block()
         } finally {
-            socket.soTimeout = readTimeoutMillis
+            socket.soTimeout = previous
         }
     }
 }
@@ -48,7 +48,8 @@ internal class StreamGoogleTvRemoteTransport(
 }
 
 /** The server explicitly rejected a command (e.g. remote deauthorized); must reach the caller. */
-internal class GoogleTvRemoteServerException(message: String) : IOException(message)
+internal class GoogleTvRemoteServerException(val echoedCommand: ByteArray?) :
+    IOException("Google TV returned a Remote v2 error")
 
 /**
  * A timeout or EOF struck after part of a frame was consumed: the prefix is
@@ -70,8 +71,15 @@ internal class GoogleTvRemoteV2Session(
     private var activeFeatures = GoogleTvRemoteProtocol.FEATURE_MASK
     private var sentInitialFallback = false
     private var negotiated = false
+    private var sentApplicationCommand = false
 
     fun send(command: RemoteCommand, beforeWrite: () -> Unit = {}) {
+        val message = prepare(command)
+        beforeWrite()
+        transmit(message)
+    }
+
+    fun prepare(command: RemoteCommand): ByteArray {
         if (!negotiated) {
             negotiateUntilStarted()
             negotiated = true
@@ -79,15 +87,29 @@ internal class GoogleTvRemoteV2Session(
             drainServerMessages()
         }
         requireFeature(command.requiredFeature())
-        beforeWrite()
-        output.writeFrame(command.toRemoteMessage())
-        drainServerMessages()
+        return command.toRemoteMessage()
+    }
+
+    fun transmit(message: ByteArray) {
+        val firstApplicationCommand = !sentApplicationCommand
+        sentApplicationCommand = true
+        try {
+            output.writeFrame(message)
+            drainServerMessages()
+        } catch (error: GoogleTvRemoteServerException) {
+            // No request ID exists in Remote v2. A later error can be a delayed
+            // echo of an earlier command, including an identical repeated key.
+            if (firstApplicationCommand && error.echoedCommand?.contentEquals(message) == true) throw error
+            throw CommandDeliveryUncertainException(error)
+        } catch (error: IOException) {
+            throw CommandDeliveryUncertainException(error)
+        }
     }
 
     private fun negotiateUntilStarted() {
-        val deadline = System.currentTimeMillis() + negotiationTimeoutMillis
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(negotiationTimeoutMillis)
         var sawServerMessage = false
-        while (System.currentTimeMillis() < deadline) {
+        while (System.nanoTime() - deadline < 0) {
             val started = readAndHandleServerMessage(
                 onTimeout = {
                     if (!sawServerMessage && !sentInitialFallback) {
@@ -96,7 +118,7 @@ internal class GoogleTvRemoteV2Session(
                         output.writeFrame(remoteSetActive(activeFeatures))
                         return@readAndHandleServerMessage false
                     }
-                    if (System.currentTimeMillis() >= deadline) {
+                    if (System.nanoTime() - deadline >= 0) {
                         throw IOException("Google TV did not finish Remote v2 negotiation (timed out)")
                     }
                     false
@@ -109,25 +131,11 @@ internal class GoogleTvRemoteV2Session(
     }
 
     private fun drainServerMessages() {
-        try {
-            while (transport.pendingBytes() > 0) {
-                readAndHandleServerMessage(onTimeout = { return })
+        transport.withDrainReadTimeout {
+            repeat(MAX_DRAIN_FRAMES) {
+                readAndHandleServerMessage(onTimeout = { return@withDrainReadTimeout })
+                if (transport.pendingBytes() == 0) return@withDrainReadTimeout
             }
-            transport.withDrainReadTimeout {
-                try {
-                    readAndHandleServerMessage(onTimeout = { true })
-                } catch (_: SocketTimeoutException) {
-                    // Expected when no more messages are pending.
-                }
-            }
-        } catch (e: GoogleTvRemoteServerException) {
-            // Explicit server rejection must surface as a command failure, not be drained away.
-            throw e
-        } catch (e: GoogleTvRemoteStreamDesyncException) {
-            // Fail the send so the caller recycles this session instead of misframing forever.
-            throw e
-        } catch (_: IOException) {
-            // Stream ended or framing broke; caller will open a fresh session on the next send.
         }
     }
 
@@ -138,92 +146,46 @@ internal class GoogleTvRemoteV2Session(
             return onTimeout()
         }
         val fields = ProtoWire.parse(frame)
-        fields.forEach { field ->
+        var started = false
+        for (field in fields) {
             when (field.number) {
                 GoogleTvRemoteProtocol.FIELD_REMOTE_CONFIGURE -> handleConfigure(field)
-                GoogleTvRemoteProtocol.FIELD_REMOTE_SET_ACTIVE ->
+                GoogleTvRemoteProtocol.FIELD_REMOTE_SET_ACTIVE -> {
+                    field.requireMessage()
                     output.writeFrame(remoteSetActive(activeFeatures))
+                }
                 GoogleTvRemoteProtocol.FIELD_REMOTE_PING_REQUEST -> handlePing(field)
                 GoogleTvRemoteProtocol.FIELD_REMOTE_ERROR -> {
-                    val message = remoteErrorMessage(field)
-                    if (negotiated) {
-                        throw GoogleTvRemoteServerException(message)
-                    }
-                    throw IOException(message)
+                    val echo = field.requireMessage().firstOrNull { it.number == 2 }?.bytes
+                    throw GoogleTvRemoteServerException(echo)
                 }
-                GoogleTvRemoteProtocol.FIELD_REMOTE_START ->
-                    if (field.boolField(1) == true) return true
+                GoogleTvRemoteProtocol.FIELD_REMOTE_START -> {
+                    field.requireMessage()
+                    // Presence signifies the handshake completed. The inner boolean
+                    // reports whether the device is awake and may be absent in standby.
+                    started = true
+                }
             }
         }
-        return false
+        return started
     }
 
-    /**
-     * Reads one length-prefixed frame like [ProtoWire.readFrame], but a timeout
-     * or EOF after any bytes of the current frame were consumed raises
-     * [GoogleTvRemoteStreamDesyncException] instead of silently losing the prefix.
-     */
-    private fun readServerFrame(): ByteArray {
-        val size = readFrameVarint().toInt()
-        if (size < 0 || size > MAX_FRAME_SIZE_BYTES) {
-            throw IOException("ProtoWire frame size limit exceeded: $size bytes")
-        }
-        val bytes = ByteArray(size)
-        var offset = 0
-        try {
-            while (offset < size) {
-                val read = input.read(bytes, offset, size - offset)
-                if (read < 0) throw EOFException("Connection closed mid-frame ($offset/$size bytes)")
-                offset += read
-            }
-        } catch (e: IOException) {
-            throw GoogleTvRemoteStreamDesyncException(
-                "Google TV Remote v2 stream desynced: partial frame ($offset/$size bytes)",
-                e,
-            )
-        }
-        return bytes
-    }
-
-    private fun readFrameVarint(): Long {
-        var shift = 0
-        var result = 0L
-        while (shift < 64) {
-            val byte = readFrameByte(partialFrame = shift > 0)
-            if (byte < 0) throw EOFException("Connection closed while reading protobuf frame")
-            result = result or ((byte.toLong() and 0x7F) shl shift)
-            if ((byte and 0x80) == 0) return result
-            shift += 7
-        }
-        throw MalformedProtoWireException("Malformed protobuf varint")
-    }
-
-    private fun readFrameByte(partialFrame: Boolean): Int =
-        try {
-            input.read()
-        } catch (e: SocketTimeoutException) {
-            if (!partialFrame) throw e
-            throw GoogleTvRemoteStreamDesyncException(
-                "Google TV Remote v2 stream desynced: timeout inside frame header",
-                e,
-            )
+    private fun readServerFrame(): ByteArray =
+        ProtoWire.readFrame(input) { error ->
+            GoogleTvRemoteStreamDesyncException("Incomplete Google TV Remote v2 frame", error)
         }
 
-    private fun remoteErrorMessage(field: ProtoWire.Field): String {
-        val detail = field.nestedFields().firstOrNull { it.number == 1 }
-        val code = detail?.varint
-        val text = detail?.bytes?.decodeToString()?.trim()?.takeIf { it.isNotEmpty() }
-        return buildString {
-            append("Google TV returned a Remote v2 error")
-            if (code != null) append(" (code=$code)")
-            if (text != null) append(": $text")
+    private fun ProtoWire.Field.requireMessage(): List<ProtoWire.Field> =
+        bytes?.let(ProtoWire::parse)
+            ?: throw MalformedProtoWireException("Expected a Remote v2 message for field $number")
+
+    private fun ProtoWire.Field.messageNumber(number: Int): Long? =
+        requireMessage().firstOrNull { it.number == number }?.let {
+            it.varint ?: throw MalformedProtoWireException("Expected a Remote v2 numeric field")
         }
-    }
 
     private fun handleConfigure(field: ProtoWire.Field) {
-        val supportedFeatures = field.nestedFields()
-            .firstOrNull { it.number == 1 }
-            ?.varint
+        val supportedFeatures = field.messageNumber(1)
             ?: GoogleTvRemoteProtocol.FEATURE_MASK
         activeFeatures = GoogleTvRemoteProtocol.FEATURE_MASK and supportedFeatures
         requireFeature(GoogleTvRemoteProtocol.FEATURE_KEY)
@@ -231,23 +193,20 @@ internal class GoogleTvRemoteV2Session(
     }
 
     private fun handlePing(field: ProtoWire.Field) {
-        val pingValue = field.nestedFields()
-            .firstOrNull { it.number == 1 }
-            ?.varint
+        val pingValue = field.messageNumber(1)
             ?: 0L
         output.writeFrame(remotePingResponse(pingValue))
     }
 
     private fun requireFeature(feature: Long) {
         if ((activeFeatures and feature) != feature) {
-            throw IOException("Google TV Remote v2 feature $feature is not available")
+            throw UnsupportedTvCommandException("Google TV Remote v2 feature $feature is not available")
         }
     }
 
     private companion object {
         private const val NEGOTIATION_TIMEOUT_MILLIS = 5_000L
 
-        /** Mirrors the frame size cap enforced by ProtoWire. */
-        private const val MAX_FRAME_SIZE_BYTES = 65_536
+        private const val MAX_DRAIN_FRAMES = 16
     }
 }

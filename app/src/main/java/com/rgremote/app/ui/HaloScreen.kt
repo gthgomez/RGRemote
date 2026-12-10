@@ -195,6 +195,15 @@ internal fun HaloRemoteScreen(
                 onPress = { action ->
                     when (action) {
                         RingAction.SELECT -> onSelectCommand()
+                        RingAction.UP -> onCommand(RemoteCommand.Dpad(DpadDirection.UP))
+                        RingAction.DOWN -> onCommand(RemoteCommand.Dpad(DpadDirection.DOWN))
+                        RingAction.LEFT -> onCommand(RemoteCommand.Dpad(DpadDirection.LEFT))
+                        RingAction.RIGHT -> onCommand(RemoteCommand.Dpad(DpadDirection.RIGHT))
+                    }
+                },
+                onRepeat = { action ->
+                    when (action) {
+                        RingAction.SELECT -> Unit
                         RingAction.UP -> onDpadRepeat(DpadDirection.UP, dpadGeneration)
                         RingAction.DOWN -> onDpadRepeat(DpadDirection.DOWN, dpadGeneration)
                         RingAction.LEFT -> onDpadRepeat(DpadDirection.LEFT, dpadGeneration)
