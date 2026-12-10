@@ -41,7 +41,7 @@ class DeviceDiscoveryTransactionTest {
     @Test
     fun manualRokuPromotionDoesNotMoveNewerCanonicalEndpointBack() = withDao { dao ->
         val canonical = googleTv("192.168.1.20", 200).copy(
-            id = "roku:den", uniqueId = "den", type = "ROKU_TV",
+            id = "roku:den", uniqueId = "den", type = "ROKU_TV", port = 8060,
             wifiMac = "02:11:22:33:44:55",
         )
         val old = canonical.copy(
@@ -49,16 +49,23 @@ class DeviceDiscoveryTransactionTest {
             ipAddress = "192.168.1.10", lastSeenMillis = 100, hdmiPortMapping = "HDMI2",
         )
         dao.upsertDevice(canonical)
-        dao.upsertDevice(old)
+        for (observationTime in listOf(150L, 200L)) {
+            dao.upsertDevice(old)
 
-        assertTrue(dao.rekeyDeviceIdentity(old.id, canonical.copy(ipAddress = old.ipAddress, lastSeenMillis = 150)))
-        assertNull(dao.getDevice(old.id))
-        assertEquals(canonical.copy(hdmiPortMapping = "HDMI2"), dao.getDevice(canonical.id))
+            assertTrue(dao.rekeyDeviceIdentity(old.id, canonical.copy(ipAddress = old.ipAddress, lastSeenMillis = observationTime)))
+            assertNull(dao.getDevice(old.id))
+            assertEquals(canonical.copy(hdmiPortMapping = "HDMI2"), dao.getDevice(canonical.id))
+        }
     }
 
     private fun withDao(test: suspend (DeviceDao) -> Unit) = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        Room.inMemoryDatabaseBuilder(context, RGRemoteDatabase::class.java).build().use { test(it.deviceDao()) }
+        val database = Room.inMemoryDatabaseBuilder(context, RGRemoteDatabase::class.java).build()
+        try {
+            test(database.deviceDao())
+        } finally {
+            database.close()
+        }
     }
 
     private fun googleTv(ip: String, lastSeen: Long) = DeviceEntity(

@@ -1,6 +1,5 @@
 package com.rgremote.app.discovery
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
@@ -240,9 +239,10 @@ private class AndroidGoogleTvNsdPlatform(context: Context) : GoogleTvNsdPlatform
     override fun resolve(service: NsdServiceInfo, listener: NsdManager.ResolveListener) =
         manager.resolveService(service, listener)
 
-    @SuppressLint("NewApi")
     override fun stopResolution(listener: NsdManager.ResolveListener): Boolean {
-        if (Build.VERSION.SDK_INT < 33 || SdkExtensions.getExtensionVersion(33) < 7) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) < 7
+        ) return false
         manager.stopServiceResolution(listener)
         return true
     }

@@ -138,7 +138,7 @@ interface DeviceDao {
         val merged = if (existing == null) {
             updated
         } else {
-            val newestEndpoint = if (updated.lastSeenMillis >= existing.lastSeenMillis) updated else existing
+            val newestEndpoint = if (updated.lastSeenMillis > existing.lastSeenMillis) updated else existing
             existing.copy(
                 ipAddress = newestEndpoint.ipAddress,
                 port = newestEndpoint.port,
