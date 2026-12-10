@@ -30,6 +30,13 @@ Google TV is intentionally isolated. It handles Android TV pairing, navigation, 
 
 Do not make Google TV code depend on Roku internals, and do not make Roku control depend on Google TV availability. A Google protocol break must not take down Roku remote behavior.
 
+## Roku Wake
+
+With Fast TV Start, Roku ECP can stay reachable when the panel is dark. The
+main power button offers Wake for an unreachable Roku or an off, standby, or
+unknown power mode. More Controls offers explicit Wake on the selected Roku
+even when the service is online. HTTP acceptance does not confirm panel state.
+
 ## Input Visibility Invariant
 
 The app cannot prove which HDMI source is physically visible on the TV panel. Roku `query/active-app` can return `tvinput.hdmiX`, but that is only a hint. UI copy and docs must say "hint", "likely", or "mapped input" unless hardware verification proves the current claim.

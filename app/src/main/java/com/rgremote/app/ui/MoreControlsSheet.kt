@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rgremote.app.R
 import com.rgremote.app.domain.AppLaunchTarget
+import com.rgremote.app.domain.DeviceType
 import com.rgremote.app.domain.HdmiPort
 import com.rgremote.app.domain.VolumeCommand
 import com.rgremote.app.ui.ringGradientFill
@@ -60,6 +61,7 @@ internal fun MoreControlsSheet(
     accentSoft: Color,
     volumeEnabled: Boolean,
     onVolume: (VolumeCommand) -> Unit,
+    onWakeRoku: () -> Unit,
     showWatchGoogleTv: Boolean,
     showWatchRoku: Boolean,
     onWatchGoogleTv: () -> Unit,
@@ -143,11 +145,22 @@ internal fun MoreControlsSheet(
                     )
                 }
             }
-            if (showWatchGoogleTv || showWatchRoku) {
+            val canWakeRoku = state.selectedDevice?.type == DeviceType.ROKU_TV
+            if (showWatchGoogleTv || showWatchRoku || canWakeRoku) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    if (canWakeRoku) {
+                        GlassPill(
+                            label = stringResource(R.string.remote_wake),
+                            onClick = {
+                                onWakeRoku()
+                                onDismiss()
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     if (showWatchGoogleTv) {
                         GlassPill(
                             label = stringResource(R.string.ecosystem_google_tv),

@@ -22,7 +22,9 @@
 - Scan discovers the TCL Roku TV on the same subnet.
 - Scan does not show **Online** until `query/device-info` succeeds (SSDP alone is not enough).
 - The status line shows the Roku service's power mode when available.
-- Wake stays available when the saved Roku is offline. Failure gives connection or delivery feedback.
+- Wake stays available when the saved Roku is offline. When Fast TV Start
+  leaves the Roku service online with a dark panel, open More Controls and
+  choose Wake explicitly. Failure gives connection or delivery feedback.
 - Recoverable pre-write transport failures can retry and rescan. HTTP access
   rejection and uncertain post-write delivery produce distinct feedback.
 - Reassign a saved address to a different Roku and confirm zero writes to it.

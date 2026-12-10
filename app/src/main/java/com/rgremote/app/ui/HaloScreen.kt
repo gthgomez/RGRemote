@@ -261,6 +261,7 @@ internal fun HaloRemoteScreen(
             accentSoft = accentSoft,
             volumeEnabled = volumeEnabled && controlsEnabled,
             onVolume = onVolume,
+            onWakeRoku = { onCommand(RemoteCommand.PowerOn) },
             showWatchGoogleTv = showWatchGoogleTv,
             showWatchRoku = showWatchRoku,
             onWatchGoogleTv = onWatchGoogleTv,

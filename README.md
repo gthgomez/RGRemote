@@ -99,8 +99,10 @@ The debug APK lands in `app/build/outputs/apk/debug/`.
 
 - A Roku scan verifies a TV's serial before saving its address. If a saved TV
   moves, reconnect can rescan before sending. Wake remains available while a
-  Roku is offline. When valid MAC addresses are saved, the app sends wake
-  packets before trying a single Home keypress against the verified Roku.
+  Roku is offline. If Fast TV Start leaves the Roku reachable with a dark
+  panel, select **Wake** in **More Controls**. When valid MAC addresses are
+  saved, the app sends wake packets before trying a single Home keypress
+  against the verified Roku.
 - Paired Google TV controls remain available for reconnection. A command whose
   write may have started is never automatically replayed. If delivery is
   uncertain, check the TV before trying again. Text entry stops at the first
