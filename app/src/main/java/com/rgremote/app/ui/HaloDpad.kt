@@ -96,12 +96,14 @@ fun HaloDpad(
     forcedPressedAction: RingAction? = null,
     onPressedChange: (Boolean) -> Unit = {},
     onDown: () -> Unit = {},
+    onRepeat: (RingAction) -> Unit = onPress,
 ) {
     val halo = LocalHaloColors.current
     var pressed by rememberSaveable { mutableStateOf<RingAction?>(null) }
     val shown = forcedPressedAction ?: pressed
     val scope = rememberCoroutineScope()
     val currentOnPress by rememberUpdatedState(onPress)
+    val currentOnRepeat by rememberUpdatedState(onRepeat)
     val currentOnSequenceStart by rememberUpdatedState(onSequenceStart)
     val currentOnSequenceEnd by rememberUpdatedState(onSequenceEnd)
     val currentOnPressedChange by rememberUpdatedState(onPressedChange)
@@ -147,7 +149,7 @@ fun HaloDpad(
                 repeatJob = scope.launch {
                     delay(HoldRepeatInitialDelayMillis)
                     while (isActive) {
-                        currentOnPress(action)
+                        currentOnRepeat(action)
                         delay(HoldRepeatIntervalMillis)
                     }
                 }

@@ -1,10 +1,14 @@
 package com.rgremote.app.discovery
 
 import com.rgremote.app.data.registry.DeviceRegistry
-import com.rgremote.app.domain.DeviceType
 import com.rgremote.app.domain.RegisteredDevice
 import com.rgremote.app.roku.RokuEcpClient
-import kotlinx.coroutines.CancellationException
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class DiscoveryService(
     private val registry: DeviceRegistry,
@@ -12,54 +16,62 @@ class DiscoveryService(
     private val googleTvNsdDiscovery: GoogleTvNsdDiscovery,
     private val rokuClient: RokuEcpClient
 ) {
-    suspend fun scanRoku(): Int {
-        val found = rokuSsdpDiscovery.scan()
-        found.forEach { discovered ->
-            if (discovered.type == DeviceType.ROKU_TV) {
-                val info = try {
-                    rokuClient.queryDeviceInfo(discovered)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    null
-                }
-                if (info != null) {
-                    val identity = canonicalRokuIdentity(
-                        serialNumber = info.serialNumber,
-                        ipAddress = discovered.ipAddress,
-                        port = discovered.port,
-                        fallbackUniqueId = discovered.uniqueId
-                    )
-                    val enriched = discovered.copy(
-                        id = identity.id,
-                        friendlyName = info.friendlyName ?: discovered.friendlyName,
-                        uniqueId = identity.uniqueId,
-                        wifiMac = info.wifiMac,
-                        ethernetMac = info.ethernetMac
-                    )
-                    registry.upsertDiscoveredDevice(enriched, verifiedRokuIdentity = !info.serialNumber.isNullOrBlank())
-                    return@forEach
-                }
-            }
-            registry.upsertDiscoveredDevice(discovered)
-        }
-        return found.size
+    private val rokuDiscovery = Mutex()
+    private val networkGeneration = AtomicLong()
+
+    fun invalidateNetwork() {
+        networkGeneration.incrementAndGet()
     }
 
-    fun startGoogleTvDiscovery(onError: (String) -> Unit) {
+    suspend fun scanRoku(): Int = rokuDiscovery.withLock {
+        val generation = networkGeneration.get()
+        rokuSsdpDiscovery.scan().count { saveRoku(it, generation) }
+    }
+
+    suspend fun saveRokuAnnouncement(device: RegisteredDevice): Boolean {
+        val generation = networkGeneration.get()
+        return rokuDiscovery.withLock { saveRoku(device, generation) }
+    }
+
+    private suspend fun saveRoku(device: RegisteredDevice, generation: Long): Boolean {
+        if (generation != networkGeneration.get()) return false
+        val info = try {
+            rokuClient.queryDeviceInfo(device)
+        } catch (_: IOException) {
+            return false
+        }
+        val serial = info.serialNumber?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (!device.uniqueId.startsWith("manual:") && !device.uniqueId.equals(serial, ignoreCase = true)) return false
+        currentCoroutineContext().ensureActive()
+        if (generation != networkGeneration.get()) return false
+        val identity = canonicalRokuIdentity(serial, device.ipAddress, device.port)
+        registry.upsertDiscoveredDevice(
+            device.copy(
+                id = identity.id,
+                friendlyName = info.friendlyName ?: device.friendlyName,
+                uniqueId = identity.uniqueId,
+                wifiMac = info.wifiMac,
+                ethernetMac = info.ethernetMac,
+            ),
+            verifiedRokuIdentity = true,
+        )
+        return true
+    }
+
+    fun startGoogleTvDiscovery(onError: (String) -> Unit, onWarning: (String) -> Unit) {
         googleTvNsdDiscovery.start(
-            onDevice = { device -> saveAsync(device) },
-            onError = onError
+            onDevice = { device ->
+                registry.upsertDiscoveredDevice(device)
+                onSaved()
+            },
+            onError = onError,
+            onWarning = onWarning,
         )
     }
 
-    fun stopGoogleTvDiscovery() {
-        googleTvNsdDiscovery.stop()
-    }
+    fun stopGoogleTvDiscovery() = googleTvNsdDiscovery.stop()
 
-    fun destroy() {
-        googleTvNsdDiscovery.destroy()
-    }
+    fun destroy() = googleTvNsdDiscovery.destroy()
 
-    var saveAsync: (RegisteredDevice) -> Unit = {}
+    var onSaved: () -> Unit = {}
 }

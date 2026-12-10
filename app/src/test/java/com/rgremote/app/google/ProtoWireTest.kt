@@ -5,6 +5,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ProtoWireTest {
@@ -28,6 +29,23 @@ class ProtoWireTest {
 
         assertEquals(8, field.number)
         assertEquals(42L, nestedField.varint)
+    }
+
+    @Test
+    fun frameLengthsAreCheckedBeforeNarrowing() {
+        val wrapToSingleByte = byteArrayOf(0x81.toByte(), 0x80.toByte(), 0x80.toByte(), 0x80.toByte(), 0x10, 1)
+        assertThrows(MalformedProtoWireException::class.java) {
+            ProtoWire.readFrame(ByteArrayInputStream(wrapToSingleByte))
+        }
+    }
+
+    @Test
+    fun frameRejectsTruncatedHeaderAndPayload() {
+        for (data in listOf(byteArrayOf(0x80.toByte()), byteArrayOf(3, 1, 2))) {
+            assertThrows(MalformedProtoWireException::class.java) {
+                ProtoWire.readFrame(ByteArrayInputStream(data))
+            }
+        }
     }
 
     @Test

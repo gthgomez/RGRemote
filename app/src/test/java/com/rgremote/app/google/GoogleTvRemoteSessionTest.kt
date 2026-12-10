@@ -1,11 +1,14 @@
 package com.rgremote.app.google
 
+import com.rgremote.app.domain.CommandDeliveryUncertainException
+import com.rgremote.app.domain.UnsupportedTvCommandException
 import com.rgremote.app.domain.DpadDirection
 import com.rgremote.app.domain.RemoteCommand
 import com.rgremote.app.domain.VolumeCommand
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.SocketTimeoutException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,13 +17,21 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.Parameterized
 
-private fun testSession(input: ByteArrayInputStream, output: ByteArrayOutputStream): GoogleTvRemoteV2Session =
-    GoogleTvRemoteV2Session(
-        StreamGoogleTvRemoteTransport(
-            input = input,
-            output = output,
-        ),
-    )
+private fun testSession(input: ByteArrayInputStream, output: ByteArrayOutputStream): GoogleTvRemoteV2Session {
+    val script = input
+    val writes = output
+    return GoogleTvRemoteV2Session(object : GoogleTvRemoteTransport {
+        override val input: InputStream = object : InputStream() {
+            override fun read(): Int = script.read().also {
+                if (it < 0) throw SocketTimeoutException("Quiet TLS link")
+            }
+            override fun available(): Int = script.available()
+        }
+        override val output: OutputStream = writes
+        override fun pendingBytes(): Int = input.available()
+        override fun withDrainReadTimeout(block: () -> Unit) = block()
+    })
+}
 
 private fun negotiationScript(): ByteArrayInputStream =
     framed(
@@ -185,12 +196,12 @@ class GoogleTvRemoteSessionTest {
             session.send(RemoteCommand.Volume(VolumeCommand.DOWN))
         }.exceptionOrNull()
 
-        assertTrue(error is java.io.IOException)
+        assertTrue(error is UnsupportedTvCommandException)
         assertTrue(error?.message?.contains("feature ${GoogleTvRemoteProtocol.FEATURE_VOLUME}") == true)
     }
 
     @Test
-    fun send_surfacesRemoteErrorAfterNegotiation() {
+    fun uncorrelatedRemoteErrorAfterWriteMakesDeliveryUncertain() {
         val session = testSession(
             input = framed(
                 serverRemoteConfigure(GoogleTvRemoteProtocol.FEATURE_MASK),
@@ -203,9 +214,26 @@ class GoogleTvRemoteSessionTest {
 
         val error = runCatching { session.send(RemoteCommand.Home) }.exceptionOrNull()
 
-        assertTrue(error is GoogleTvRemoteServerException)
-        assertTrue(error is java.io.IOException)
-        assertTrue(error?.message?.contains("Remote v2 error") == true)
+        assertTrue(error is CommandDeliveryUncertainException)
+        assertTrue(error?.cause is GoogleTvRemoteServerException)
+    }
+
+    @Test
+    fun echoedFirstCommandIsAnExplicitRejectionButDifferentEchoIsUncertain() {
+        for (echo in listOf(RemoteCommand.Home, RemoteCommand.Back)) {
+            val errorFrame = ProtoWire.messageField(
+                GoogleTvRemoteProtocol.FIELD_REMOTE_ERROR,
+                ProtoWire.message(
+                    ProtoWire.varintField(1, 1),
+                    ProtoWire.messageField(2, echo.toRemoteMessage()),
+                ),
+            )
+            val session = testSession(framed(serverRemoteStart(), errorFrame), ByteArrayOutputStream())
+            val failure = runCatching { session.send(RemoteCommand.Home) }.exceptionOrNull()
+
+            if (echo == RemoteCommand.Home) assertTrue(failure is GoogleTvRemoteServerException)
+            else assertTrue(failure is CommandDeliveryUncertainException)
+        }
     }
 
     @Test
@@ -221,8 +249,9 @@ class GoogleTvRemoteSessionTest {
 
         val error = runCatching { session.send(RemoteCommand.Home) }.exceptionOrNull()
 
-        assertTrue(error is GoogleTvRemoteStreamDesyncException)
-        assertTrue(error is java.io.IOException)
+        assertTrue(error is CommandDeliveryUncertainException)
+        assertTrue(error?.cause is GoogleTvRemoteStreamDesyncException)
+        assertFalse(error!!.safeToReconnectBeforeWrite())
     }
 
     @Test
@@ -239,6 +268,78 @@ class GoogleTvRemoteSessionTest {
         session.send(RemoteCommand.Home)
 
         assertTrue(containsKeyCode(transport.output.toByteArray(), GoogleTvRemoteProtocol.KEYCODE_HOME))
+    }
+
+    @Test
+    fun postWriteEofReportsUncertaintyAndEmitsExactlyOneApplicationFrame() {
+        val writes = ByteArrayOutputStream()
+        val session = GoogleTvRemoteV2Session(StreamGoogleTvRemoteTransport(negotiationScript(), writes))
+
+        val failure = runCatching { session.send(RemoteCommand.Home) }.exceptionOrNull()
+
+        assertTrue(failure is CommandDeliveryUncertainException)
+        assertFalse(failure!!.safeToReconnectBeforeWrite())
+        assertEquals(1, readClientFrames(writes.toByteArray()).count {
+            keyCodeFromClientFrame(it) == GoogleTvRemoteProtocol.KEYCODE_HOME
+        })
+    }
+
+    @Test
+    fun partialApplicationWriteIsNotEligibleForReplay() {
+        val writes = ByteArrayOutputStream()
+        val transport = object : GoogleTvRemoteTransport {
+            override val input = negotiationScript()
+            override val output = object : OutputStream() {
+                override fun write(value: Int) { writes.write(value) }
+                override fun write(bytes: ByteArray) {
+                    if (containsKeyCode(bytes, GoogleTvRemoteProtocol.KEYCODE_HOME)) {
+                        writes.write(bytes, 0, 2)
+                        throw java.net.SocketException("link lost during application write")
+                    }
+                    writes.write(bytes)
+                }
+            }
+            override fun pendingBytes() = input.available()
+            override fun withDrainReadTimeout(block: () -> Unit) = block()
+        }
+        val session = GoogleTvRemoteV2Session(transport)
+        val message = session.prepare(RemoteCommand.Home)
+        val negotiationBytes = writes.size()
+
+        val failure = runCatching { session.transmit(message) }.exceptionOrNull()
+
+        assertTrue(failure is CommandDeliveryUncertainException)
+        assertFalse(failure!!.safeToReconnectBeforeWrite())
+        assertEquals(negotiationBytes + 2, writes.size())
+    }
+
+    @Test
+    fun preWriteEofCanReconnectWithoutHavingEmittedACommand() {
+        val writes = ByteArrayOutputStream()
+        val session = GoogleTvRemoteV2Session(StreamGoogleTvRemoteTransport(ByteArrayInputStream(byteArrayOf()), writes))
+
+        val failure = runCatching { session.prepare(RemoteCommand.Home) }.exceptionOrNull()
+
+        assertTrue(failure!!.safeToReconnectBeforeWrite())
+        assertEquals(0, writes.size())
+    }
+
+    @Test
+    fun standbyRemoteStartCompletesNegotiation() {
+        val writes = ByteArrayOutputStream()
+        val standby = ProtoWire.messageField(GoogleTvRemoteProtocol.FIELD_REMOTE_START, byteArrayOf())
+        testSession(framed(standby), writes).send(RemoteCommand.PowerOn)
+        assertTrue(containsKeyCode(writes.toByteArray(), GoogleTvRemoteProtocol.KEYCODE_WAKEUP))
+    }
+
+    @Test
+    fun remoteStartDoesNotHideErrorInSameEnvelope() {
+        val writes = ByteArrayOutputStream()
+        val session = testSession(framed(serverRemoteStart() + serverRemoteError()), writes)
+        val failure = runCatching { session.send(RemoteCommand.Home) }.exceptionOrNull()
+
+        assertTrue(failure is GoogleTvRemoteServerException)
+        assertFalse(containsKeyCode(writes.toByteArray(), GoogleTvRemoteProtocol.KEYCODE_HOME))
     }
 
     @Test

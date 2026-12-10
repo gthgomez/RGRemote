@@ -6,6 +6,8 @@ import com.rgremote.app.data.db.PairingCredentialEntity
 import com.rgremote.app.domain.DeviceType
 import com.rgremote.app.domain.HdmiPort
 import com.rgremote.app.domain.RegisteredDevice
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,6 +15,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 
 class DeviceRegistry(private val dao: DeviceDao) {
+    private val removalSequence = AtomicLong()
+    private val removalVersions = ConcurrentHashMap<String, Long>()
     private val replacements = MutableStateFlow<Map<String, String>>(emptyMap())
     val replacedDeviceIds = replacements.asStateFlow()
     val devices: Flow<List<RegisteredDevice>> =
@@ -52,7 +56,14 @@ class DeviceRegistry(private val dao: DeviceDao) {
         return dao.getDevice(replacement.id)?.toDomain() ?: replacement
     }
 
+    fun removalVersion(deviceId: String): Long = maxOf(
+        removalVersions[deviceId] ?: 0,
+        removalVersions[resolveDeviceId(deviceId)] ?: 0,
+    )
+
     suspend fun removeDevice(deviceId: String) {
+        val version = removalSequence.incrementAndGet()
+        removalVersions.merge(deviceId, version, ::maxOf)
         recordReplacements(dao.removeDeviceAndDedupe(deviceId))
     }
 
@@ -98,8 +109,8 @@ class DeviceRegistry(private val dao: DeviceDao) {
     suspend fun getCredential(deviceId: String): PairingCredentialEntity? =
         dao.getPairingCredential(deviceId)
 
-    suspend fun saveCredential(credential: PairingCredentialEntity): Boolean =
-        dao.savePairingForSavedDevice(credential)
+    suspend fun saveCredential(credential: PairingCredentialEntity, endpoint: RegisteredDevice): Boolean =
+        dao.savePairingForSavedDevice(credential, endpoint.ipAddress, endpoint.port)
 
     suspend fun deleteCredential(deviceId: String) {
         dao.deletePairingCredential(deviceId)

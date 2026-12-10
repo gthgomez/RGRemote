@@ -1,5 +1,7 @@
 package com.rgremote.app.data.db
 
+import com.rgremote.app.network.matchesSavedMac
+
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -51,8 +53,13 @@ interface DeviceDao {
     suspend fun upsertPairingCredential(credential: PairingCredentialEntity)
 
     @Transaction
-    suspend fun savePairingForSavedDevice(credential: PairingCredentialEntity): Boolean {
-        if (getDevice(credential.deviceId) == null) return false
+    suspend fun savePairingForSavedDevice(
+        credential: PairingCredentialEntity,
+        ipAddress: String,
+        port: Int,
+    ): Boolean {
+        val device = getDevice(credential.deviceId) ?: return false
+        if (device.type != "GOOGLE_TV" || device.ipAddress != ipAddress || device.port != port) return false
         upsertPairingCredential(credential)
         return true
     }
@@ -101,6 +108,7 @@ interface DeviceDao {
         ) return emptyMap()
 
         val previous = getDevice(device.id)
+        if (previous != null && previous.lastSeenMillis > device.lastSeenMillis) return emptyMap()
         val promoted = if (verifiedRokuIdentity) {
             atEndpoint.filter { old -> canPromoteRokuAtEndpoint(old, device) }
         } else {
@@ -130,9 +138,10 @@ interface DeviceDao {
         val merged = if (existing == null) {
             updated
         } else {
+            val newestEndpoint = if (updated.lastSeenMillis > existing.lastSeenMillis) updated else existing
             existing.copy(
-                ipAddress = updated.ipAddress,
-                port = updated.port,
+                ipAddress = newestEndpoint.ipAddress,
+                port = newestEndpoint.port,
                 hdmiPortMapping = existing.hdmiPortMapping ?: updated.hdmiPortMapping,
                 friendlyName = longest(existing.friendlyName, updated.friendlyName),
                 lastSeenMillis = maxOf(existing.lastSeenMillis, updated.lastSeenMillis),
@@ -209,12 +218,7 @@ internal fun canPromoteRokuAtEndpoint(stale: DeviceEntity, replacement: DeviceEn
         stale.ipAddress != replacement.ipAddress || stale.port != replacement.port
     ) return false
 
-    val knownMacs = listOf(stale.wifiMac to replacement.wifiMac, stale.ethernetMac to replacement.ethernetMac)
-        .filter { (saved, _) -> !saved.isNullOrBlank() }
-    if (knownMacs.isEmpty()) return true
-    val reportedMacs = knownMacs.filter { (_, reported) -> !reported.isNullOrBlank() }
-    return reportedMacs.isNotEmpty() &&
-        reportedMacs.all { (saved, reported) -> saved.equals(reported, ignoreCase = true) }
+    return matchesSavedMac(stale.wifiMac, stale.ethernetMac, replacement.wifiMac, replacement.ethernetMac)
 }
 
 internal fun mergeDiscoveryRow(incoming: DeviceEntity, saved: DeviceEntity): DeviceEntity =

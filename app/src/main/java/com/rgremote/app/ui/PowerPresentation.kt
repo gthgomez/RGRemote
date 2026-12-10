@@ -21,7 +21,8 @@ internal data class PowerPresentation(
  *
  * Roku never receives [RemoteCommand.PowerToggle]: `RokuEcpClient` rejects it.
  * When the power mode is unknown the safe fallback is [RemoteCommand.PowerOn]
- * (Wake-over-WLAN + Home), which is harmless if the TV is already on.
+ * (Wake-over-WLAN + Home). The explicit Wake action in More Controls is
+ * also available when Fast TV Start leaves the Roku service reachable.
  *
  * Both standby (`displayoff`/`standby`) AND deep off (`poweroff`) resolve to
  * wake: deep-off includes Fast TV Start TVs whose ECP still answers while the

@@ -8,8 +8,13 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.URI
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 internal const val ROKU_SSDP_MX_SECONDS = 3
@@ -27,10 +32,10 @@ class RokuSsdpDiscovery(
     suspend fun scan(timeoutMillis: Int = ROKU_SSDP_DEFAULT_TIMEOUT_MILLIS): List<RegisteredDevice> =
         withContext(Dispatchers.IO) {
             val lock = multicastLock()
-            lock?.acquire()
             try {
+                lock?.acquire()
                 DatagramSocket().use { socket ->
-                    val deadlineMillis = clockMillis() + timeoutMillis.coerceAtLeast(0)
+                    val deadlineMillis = elapsedMillis() + timeoutMillis.coerceAtLeast(0)
                     val search = buildString {
                         append("M-SEARCH * HTTP/1.1\r\n")
                         append("Host: 239.255.255.250:1900\r\n")
@@ -53,43 +58,35 @@ class RokuSsdpDiscovery(
             }
         }
 
-    private fun sendSearchProbes(
+    private suspend fun sendSearchProbes(
         socket: DatagramSocket,
         packet: DatagramPacket,
         deadlineMillis: Long
     ) {
         repeat(ROKU_SSDP_PROBE_COUNT) { index ->
-            if (clockMillis() >= deadlineMillis) return
+            currentCoroutineContext().ensureActive()
+            if (elapsedMillis() >= deadlineMillis) return
             socket.send(packet)
             if (index < ROKU_SSDP_PROBE_COUNT - 1) {
-                sleepUntilNextProbe(deadlineMillis)
+                delay(minOf(ROKU_SSDP_PROBE_SPACING_MILLIS, deadlineMillis - elapsedMillis()).coerceAtLeast(0))
             }
         }
     }
 
-    private fun sleepUntilNextProbe(deadlineMillis: Long) {
-        val sleepMillis = minOf(ROKU_SSDP_PROBE_SPACING_MILLIS, deadlineMillis - clockMillis())
-        if (sleepMillis <= 0) return
-        try {
-            Thread.sleep(sleepMillis)
-        } catch (error: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-    }
-
-    private fun receiveResponses(socket: DatagramSocket, deadlineMillis: Long): List<RegisteredDevice> {
+    private suspend fun receiveResponses(socket: DatagramSocket, deadlineMillis: Long): List<RegisteredDevice> {
         val devices = linkedMapOf<String, RegisteredDevice>()
         while (true) {
+            currentCoroutineContext().ensureActive()
             val remainingMillis = remainingMillis(deadlineMillis)
             if (remainingMillis <= 0) break
-            socket.soTimeout = remainingMillis
+            socket.soTimeout = minOf(remainingMillis, 200)
             val buffer = ByteArray(4096)
             val packet = DatagramPacket(buffer, buffer.size)
-            val received = runCatching {
+            try {
                 socket.receive(packet)
-                true
-            }.getOrDefault(false)
-            if (!received) break
+            } catch (_: SocketTimeoutException) {
+                continue
+            }
 
             val response = String(packet.data, 0, packet.length, Charsets.UTF_8)
             val headers = response.headers()
@@ -100,7 +97,8 @@ class RokuSsdpDiscovery(
             }
             val location = headers["location"] ?: continue
             val uri = runCatching { URI(location) }.getOrNull() ?: continue
-            val ip = uri.host ?: packet.address.hostAddress ?: continue
+            val ip = packet.address.hostAddress ?: continue
+            if (uri.scheme != "http" || uri.host != ip) continue
             val port = if (uri.port > 0) uri.port else 8060
             val identity = canonicalRokuIdentity(
                 serialNumber = extractRokuSerialFromUsn(headers["usn"]),
@@ -130,8 +128,10 @@ class RokuSsdpDiscovery(
         }
     }
 
+    private fun elapsedMillis(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+
     private fun remainingMillis(deadlineMillis: Long): Int =
-        (deadlineMillis - clockMillis())
+        (deadlineMillis - elapsedMillis())
             .coerceAtMost(Int.MAX_VALUE.toLong())
             .toInt()
 }

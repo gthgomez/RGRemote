@@ -7,7 +7,7 @@ import com.rgremote.app.google.ProtoWire.message
 import com.rgremote.app.google.ProtoWire.messageField
 import com.rgremote.app.google.ProtoWire.stringField
 import com.rgremote.app.google.ProtoWire.varintField
-import java.io.IOException
+import com.rgremote.app.domain.UnsupportedTvCommandException
 
 internal object GoogleTvRemoteProtocol {
     const val FEATURE_PING = 1L
@@ -116,7 +116,7 @@ internal fun RemoteCommand.requiredFeature(): Long =
         RemoteCommand.PowerOff,
         RemoteCommand.PowerToggle -> GoogleTvRemoteProtocol.FEATURE_POWER
         is RemoteCommand.LaunchApp -> GoogleTvRemoteProtocol.FEATURE_APP_LINK
-        is RemoteCommand.SetInput -> throw IOException("Google TV cannot switch the TV panel input")
+        is RemoteCommand.SetInput -> throw UnsupportedTvCommandException("Google TV cannot switch the TV panel input")
     }
 
 internal fun RemoteCommand.toRemoteMessage(): ByteArray =
@@ -130,7 +130,7 @@ internal fun RemoteCommand.toRemoteMessage(): ByteArray =
         RemoteCommand.FastForward -> keyInject(GoogleTvRemoteProtocol.KEYCODE_MEDIA_FAST_FORWARD)
         is RemoteCommand.Character -> keyInject(
             char.googleTvKeyCode()
-                ?: throw IOException("Character '${char}' cannot be typed on Google TV")
+                ?: throw UnsupportedTvCommandException("Character '${char}' cannot be typed on Google TV")
         )
         RemoteCommand.KeyboardEnter -> keyInject(GoogleTvRemoteProtocol.KEYCODE_ENTER)
         RemoteCommand.KeyboardBackspace -> keyInject(GoogleTvRemoteProtocol.KEYCODE_DEL)
@@ -139,7 +139,7 @@ internal fun RemoteCommand.toRemoteMessage(): ByteArray =
         RemoteCommand.PowerOff -> keyInject(GoogleTvRemoteProtocol.KEYCODE_SLEEP)
         RemoteCommand.PowerToggle -> keyInject(GoogleTvRemoteProtocol.KEYCODE_POWER)
         is RemoteCommand.LaunchApp -> appLink(appIdOrUri.toGoogleTvAppLink())
-        is RemoteCommand.SetInput -> throw IOException("Google TV cannot switch the TV panel input")
+        is RemoteCommand.SetInput -> throw UnsupportedTvCommandException("Google TV cannot switch the TV panel input")
     }
 
 internal fun remoteConfigure(activeFeatures: Long): ByteArray {

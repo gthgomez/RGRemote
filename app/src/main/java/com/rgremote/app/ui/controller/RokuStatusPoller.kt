@@ -9,6 +9,8 @@ import com.rgremote.app.roku.RokuConnectionCoordinator
 import com.rgremote.app.roku.RokuNetworkAccessException
 import com.rgremote.app.roku.RokuPowerMode
 import com.rgremote.app.roku.displayMessage
+import com.rgremote.app.roku.RokuIdentityMismatchException
+import com.rgremote.app.roku.RokuHttpRejectionException
 import com.rgremote.app.ui.ConnectionStatus
 import com.rgremote.app.ui.RGRemoteUiState
 import com.rgremote.app.ui.RokuControlAvailability
@@ -123,7 +125,9 @@ class RokuStatusPoller(
                     }
             }
             .onFailure { error ->
-                registry.markCommandFailure(device)
+                if (error !is RokuNetworkAccessException && error !is RokuHttpRejectionException) {
+                    registry.markCommandFailure(device)
+                }
             }
     }
 
@@ -149,12 +153,12 @@ class RokuStatusPoller(
             executeStatusProbe(device).onFailure { error ->
                 statusWriter.writeForDevice(device.id) { state ->
                     state.copy(
-                        connectionStatus = ConnectionStatus.OFFLINE,
-                        diagnosticMessage = if (error is RokuNetworkAccessException) {
-                            error.message
-                        } else {
-                            "Roku ECP connection offline"
-                        }
+                        connectionStatus = when (error) {
+                            is RokuNetworkAccessException, is RokuHttpRejectionException,
+                            is RokuIdentityMismatchException -> ConnectionStatus.CONNECTION_FAILED
+                            else -> ConnectionStatus.OFFLINE
+                        },
+                        diagnosticMessage = error.displayMessage(),
                     )
                 }
             }

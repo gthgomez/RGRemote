@@ -24,15 +24,14 @@ class DiscoveryCoordinator(
     private val showFeedback: (String) -> Unit,
     private val onRokuDiscovered: suspend (RegisteredDevice) -> Unit
 ) {
+    private var googleSearchRequested = false
     private var startupDiscoveryStarted = false
     private var ssdpDedupeJob: Job? = null
     private var scanJob: Job? = null
+    private var networkRestart: Job? = null
 
     private val ssdpListener = RokuSsdpListener(context) { device ->
-        scope.launch {
-            registry.upsertDiscoveredDevice(device)
-            scheduleDedupe()
-        }
+        if (discoveryService.saveRokuAnnouncement(device)) scheduleDedupe()
     }
 
     fun startSsdpListener() {
@@ -45,15 +44,22 @@ class DiscoveryCoordinator(
         ssdpDedupeJob = null
     }
 
-    /**
-     * Trigger a debounced dedupe from outside the SSDP listener path
-     * (e.g., Google TV NSD discovery via [RGRemoteViewModel]'s saveAsync).
-     */
     fun requestDedupe() {
         scheduleDedupe()
     }
 
+    fun cancelScan() {
+        networkRestart?.cancel()
+        networkRestart = null
+        scanJob?.cancel()
+    }
+
     fun stopDiscovery() {
+        googleSearchRequested = false
+        pauseGoogleDiscovery()
+    }
+
+    fun pauseGoogleDiscovery() {
         discoveryService.stopGoogleTvDiscovery()
         updateState { it.copy(googleDiscoveryRunning = false) }
     }
@@ -83,18 +89,45 @@ class DiscoveryCoordinator(
         }
     }
 
+    fun resumeGoogleDiscovery() {
+        if (googleSearchRequested) startGoogleDiscovery()
+    }
+
     fun startGoogleDiscovery() {
+        googleSearchRequested = true
         updateState { it.copy(googleDiscoveryRunning = true) }
         runCatching {
-            discoveryService.startGoogleTvDiscovery { error ->
-                updateState { it.copy(googleDiscoveryRunning = false) }
-                showFeedback(error)
-            }
+            discoveryService.startGoogleTvDiscovery(
+                onError = { error ->
+                    googleSearchRequested = false
+                    updateState { it.copy(googleDiscoveryRunning = false) }
+                    showFeedback(error)
+                },
+                onWarning = showFeedback,
+            )
         }
             .onFailure {
                 updateState { state -> state.copy(googleDiscoveryRunning = false) }
                 showFeedback("Google TV search failed: ${it.message}")
             }
+    }
+
+    fun restartNetworkDiscovery() {
+        val interruptedScan = scanJob?.takeUnless { it.isCompleted }
+        val resumeScan = interruptedScan != null || networkRestart?.isActive == true
+        networkRestart?.cancel()
+        interruptedScan?.cancel()
+        if (ssdpListener.isRunning) {
+            stopSsdpListener()
+            startSsdpListener()
+        }
+        if (getState().googleDiscoveryRunning) startGoogleDiscovery()
+        if (resumeScan) {
+            networkRestart = scope.launch {
+                interruptedScan?.join()
+                scan()
+            }
+        }
     }
 
     fun onNearbyWifiPermissionResult(granted: Boolean) {

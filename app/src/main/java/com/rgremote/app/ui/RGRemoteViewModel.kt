@@ -288,23 +288,24 @@ class RGRemoteViewModel(
                 }
             }
         }
-        discoveryService.saveAsync = { device ->
-            viewModelScope.launch {
-                registry.upsertDiscoveredDevice(device)
-                discoveryCoordinator.requestDedupe()
-            }
-        }
+        discoveryService.onSaved = discoveryCoordinator::requestDedupe
 
         val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 super.onAvailable(network)
                 googleTvAdapter.invalidateSession()
+                rokuConnection.invalidateEndpointEvidence()
+                discoveryService.invalidateNetwork()
+                viewModelScope.launch { discoveryCoordinator.restartNetworkDiscovery() }
             }
 
             override fun onLost(network: Network) {
                 super.onLost(network)
                 googleTvAdapter.invalidateSession()
+                rokuConnection.invalidateEndpointEvidence()
+                discoveryService.invalidateNetwork()
+                viewModelScope.launch { discoveryCoordinator.restartNetworkDiscovery() }
             }
         }
         connectivityManager.registerDefaultNetworkCallback(callback)
@@ -370,6 +371,8 @@ class RGRemoteViewModel(
     fun removeSavedDevice(deviceId: String) {
         viewModelScope.launch {
             registry.removeDevice(deviceId)
+            googleTvAdapter.invalidateSession(deviceId)
+            pairingManager.cancelPairing(deviceId)
             val selectedId = localState.value.selectedDeviceId ?: uiPreferences.selectedDeviceId
             if (selectedId != deviceId) return@launch feedback.show("Removed saved device")
             uiPreferences.setSelectedDeviceId(null)
@@ -393,11 +396,14 @@ class RGRemoteViewModel(
 
     private fun startForegroundPolling() {
         discoveryCoordinator.startSsdpListener()
+        discoveryCoordinator.resumeGoogleDiscovery()
         rokuStatusPoller.startPolling()
     }
 
     private fun stopForegroundPolling() {
         discoveryCoordinator.stopSsdpListener()
+        discoveryCoordinator.cancelScan()
+        discoveryCoordinator.pauseGoogleDiscovery()
         rokuStatusPoller.stopPolling()
     }
 
@@ -405,6 +411,7 @@ class RGRemoteViewModel(
         super.onCleared()
         rokuAdapter.shutdown()
         googleTvAdapter.shutdown()
+        pairingManager.shutdown()
         stopDiscovery()
         stopForegroundPolling()
         discoveryService.destroy()
@@ -702,31 +709,24 @@ class RGRemoteViewModel(
         val roku = state.rokuDevice ?: return feedback.show("Add a Roku TV first")
         val google = state.googleTvDevice ?: return feedback.show("Add a Google TV first")
         val port = google.hdmiPortMapping ?: return feedback.show("Map the Google TV HDMI port first")
+        val rokuTarget = commandExecutor.targetGuard(roku)
+        val googleTarget = commandExecutor.targetGuard(google)
         commandExecutor.enqueueCommand {
-            if (commandExecutor.sendTo(roku, RemoteCommand.SetInput(port), showFeedback = false).isFailure) {
-                feedback.show("Failed to switch TV input")
-                return@enqueueCommand
-            }
+            if (commandExecutor.sendTo(roku, RemoteCommand.SetInput(port), beforeWrite = rokuTarget).isFailure) return@enqueueCommand
             delay(800)
-            rokuStatusPoller.refreshRokuStatus(roku)
-            if (commandExecutor.sendTo(google, RemoteCommand.Home, showFeedback = false).isFailure) {
-                feedback.show("Failed to open Google TV")
-                return@enqueueCommand
-            }
+            if (commandExecutor.sendTo(google, RemoteCommand.Home, beforeWrite = googleTarget).isFailure) return@enqueueCommand
             localState.update { it.copy(selectedDeviceId = google.id) }
-            feedback.show("Switched to Google TV")
+            feedback.show("Sent input and Home commands. Google TV remote selected.")
         }
     }
 
     fun watchRoku() {
         val roku = uiState.value.rokuDevice ?: return feedback.show("Add a Roku TV first")
+        val rokuTarget = commandExecutor.targetGuard(roku)
         commandExecutor.enqueueCommand {
-            if (commandExecutor.sendTo(roku, RemoteCommand.Home, showFeedback = false).isFailure) {
-                feedback.show("Failed to switch to Roku")
-                return@enqueueCommand
-            }
+            if (commandExecutor.sendTo(roku, RemoteCommand.Home, beforeWrite = rokuTarget).isFailure) return@enqueueCommand
             localState.update { it.copy(selectedDeviceId = roku.id) }
-            feedback.show("Switched to Roku")
+            feedback.show("Sent Home. Roku remote selected.")
         }
     }
 
@@ -754,7 +754,11 @@ class RGRemoteViewModel(
         try {
             rokuConnection.probeDeviceInfo(probeDevice, saved = false)
                 .onSuccess { info ->
-                    val uniqueId = info.serialNumber ?: probeDevice.uniqueId
+                    val uniqueId = info.serialNumber?.takeIf { it.isNotBlank() } ?: run {
+                        localState.update(withStatus(ConnectionStatus.CONNECTION_FAILED))
+                        localState.update(withDiagnostic("The Roku did not provide a serial number. Scan to find the TV."))
+                        return@onSuccess
+                    }
                     val device = probeDevice.copy(
                         id = "roku:${uniqueId.lowercase()}",
                         uniqueId = uniqueId,
@@ -766,7 +770,7 @@ class RGRemoteViewModel(
                         wifiMac = info.wifiMac,
                         ethernetMac = info.ethernetMac
                     )
-                    registry.upsertDiscoveredDevice(device, verifiedRokuIdentity = !info.serialNumber.isNullOrBlank())
+                    registry.upsertDiscoveredDevice(device, verifiedRokuIdentity = true)
                     if (registry.getDevice(device.id)?.id != device.id) {
                         feedback.show("This address is already saved. Select that Roku from Saved TVs.")
                         return@onSuccess
